@@ -807,6 +807,23 @@ async function main() {
             cdpPort: l.port,
             bravePid,
           }, { force: true });
+          // Field report 2026-11-26 (ask as-ops/ask-l2u2dx): a launch is a side
+          // effect of whatever tool call needed Brave. Say so in that call's
+          // result — a relay_status read before it said braveAlive:false, and
+          // on macOS the window opened in the background (openFirstWindow), so
+          // a person asked to sign in could not find it.
+          if (!l.attached) {
+            const headless = RELAY_ENV.BROWSER_HEADLESS_ENABLE === "true";
+            pushNotice(
+              `[browser-mcp-relay] Brave LAUNCHED for this call (pid ${bravePid || "unknown"}, ${mode} profile "${project}"); `
+              + "a relay_status read before this call is out of date."
+              + (headless
+                ? " This Brave is HEADLESS: it has no window, so no person can use it."
+                : process.platform === "darwin"
+                  ? " Its window opened in the BACKGROUND without taking focus — it may be behind other windows or on another desktop Space. Tell the person that before asking them to use it (e.g. to sign in)."
+                  : ""),
+            );
+          }
           // V1-5 (2026-06-01): invalidate the cached `bridge` when the
           // underlying Brave context/process dies. Without this listener, a
           // crashed/force-quit Brave leaves `bridge` pointing at a dead
