@@ -149,3 +149,118 @@ test("two calls failing on ONE shared upstream-spawn error: only the launcher's 
     await r.stop();
   }
 });
+
+// Review of 585a448, LOW a: the error a launching call throws is a NEW Error
+// (the thrown one may be shared). The MCP SDK answers a thrown error with its
+// message, code and data (shared/protocol.js _onrequest): the new one must keep
+// the original's code and data, and the shared original stays as it was.
+test("a launching call that fails with a coded error keeps its code and data, on the wire too; the shared error is not mutated", T, async () => {
+  const { RelayServer } = require("../src/relay-server.js");
+  const { Server } = require("@modelcontextprotocol/sdk/server/index.js");
+  const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
+  const { InMemoryTransport } = require("@modelcontextprotocol/sdk/inMemory.js");
+  const { CallToolRequestSchema } = require("@modelcontextprotocol/sdk/types.js");
+
+  const NOTE = `${NOTICE} Brave LAUNCHED for this call (test)`;
+  const shared = Object.assign(new Error("upstream refused the call"), { code: -32050, data: { reason: "fixture", n: 1 } });
+  const before = { message: shared.message, code: shared.code, data: structuredClone(shared.data), keys: Object.keys(shared).sort() };
+  let launched = false;
+  const relay = new RelayServer({
+    getUpstream: async () => ({
+      request: async (method) => {
+        if (method === "tools/call") throw shared;
+        throw new Error(`unexpected method ${method}`);
+      },
+      close() {},
+    }),
+    // Like index.js: only the invocation whose launch it is gets the notice.
+    ensureBrave: async (call) => { if (!launched) { launched = true; if (call) call.launchNotice = NOTE; } },
+  });
+  const unchanged = () => {
+    assert.strictEqual(shared.message, before.message, "the shared error's message must not carry the notice");
+    assert.strictEqual(shared.code, before.code);
+    assert.deepStrictEqual(shared.data, before.data);
+    assert.deepStrictEqual(Object.keys(shared).sort(), before.keys);
+  };
+
+  // Direct: the thrown error's own state.
+  await assert.rejects(relay.handleToolsCall({ name: "navigation_go-to", arguments: { url: "about:blank" } }), (e) => {
+    assert.notStrictEqual(e, shared, "a NEW error, not the shared one");
+    assert.strictEqual(e.message, `${before.message}\n${NOTE}`);
+    assert.strictEqual(e.code, -32050, "the original's code is carried over");
+    assert.deepStrictEqual(e.data, before.data, "the original's data is carried over");
+    assert.strictEqual(e.cause, shared);
+    return true;
+  });
+  unchanged();
+
+  // On the wire: what an MCP client receives for the launching call.
+  launched = false;
+  const server = new Server({ name: "t", version: "0" }, { capabilities: { tools: {} } });
+  server.setRequestHandler(CallToolRequestSchema, async (req, extra) => relay.handleToolsCall(req.params, extra));
+  const [ct, st] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "t", version: "0" });
+  await Promise.all([server.connect(st), client.connect(ct)]);
+  try {
+    await assert.rejects(client.callTool({ name: "navigation_go-to", arguments: { url: "about:blank" } }), (e) => {
+      assert.strictEqual(e.code, -32050, `the JSON-RPC error code is the original's, not -32603; got ${e.code}`);
+      assert.deepStrictEqual(e.data, before.data, "the JSON-RPC error data is the original's");
+      assert.ok(e.message.includes(before.message) && e.message.includes(NOTE), e.message);
+      return true;
+    });
+    // A second call launched nothing: its error is the shared one, no notice.
+    await assert.rejects(client.callTool({ name: "navigation_go-to", arguments: { url: "about:blank" } }), (e) => {
+      assert.strictEqual(e.code, -32050);
+      assert.ok(!e.message.includes(NOTE), e.message);
+      return true;
+    });
+  } finally {
+    await client.close();
+    await server.close();
+  }
+  unchanged();
+});
+
+// Review of 585a448, LOW b: the plain-flags relay (a separate, unseeded
+// profile) reaches ensureBrave() through its policy's beforeCall (relay-server
+// passes it the call's context), and its launch also arms the sign-in guard.
+// The call that launches its Brave must carry the notice too.
+test("plain-flags relay: the call that launches its Brave says so, own tool and forwarded", T, async () => {
+  const os = require("node:os");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "relay-pf-home-"));
+  const MODE_LINE = require("../src/plainflags-mode.js").MODE_LINE;
+  const r = await startRelay({
+    idleMinutes: "0",
+    files: { plainflags: "", "fake-pages": JSON.stringify(["about:blank"]) },
+    extraEnv: { BROWSER_RELAY_PROFILE_MODE: "plainflags", HOME: home },
+  });
+  try {
+    const st0 = await tool(r, "relay_status");
+    const status0 = JSON.parse(st0.text);
+    assert.strictEqual(status0.profileMode, "plainflags", "precondition: the plain-flags relay is running");
+    assert.strictEqual(status0.braveAlive, false);
+    assert.strictEqual(launches(r.dir).length, 0);
+
+    const list = await tool(r, "tabs_list");
+    assert.ok(!list.res.isError, list.text);
+    assert.strictEqual(launches(r.dir).length, 1, "precondition: tabs_list launched the plain-flags Brave");
+    assert.match(r.stderr(), /HARNESS signin-guard-installed/, "precondition: the plain-flags launch path ran (sign-in guard armed)");
+    assert.ok(list.notices.includes(MODE_LINE), `precondition: a plain-flags result; got ${JSON.stringify(list.notices)}`);
+    const ln = launchNotices(list.notices);
+    assert.strictEqual(ln.length, 1, `the launching call must carry exactly one launch notice; got: ${JSON.stringify(list.notices)}`);
+    assert.match(ln[0], /relay_status read before this call is out of date/);
+
+    const again = await tool(r, "tabs_list");
+    assert.strictEqual(launches(r.dir).length, 1);
+    assert.deepStrictEqual(launchNotices(again.notices), [], "no launch notice when no Brave was launched");
+
+    // A forwarded call relaunches it (ensureBrave inside the policy's beforeCall).
+    await r.killBrave();
+    const nav = await tool(r, "navigation_go-to", { url: "about:blank" });
+    assert.strictEqual(launches(r.dir).length, 2, "precondition: the forwarded call relaunched Brave");
+    assert.strictEqual(launchNotices(nav.notices).length, 1, `the relaunching forwarded call must carry the notice; got: ${JSON.stringify(nav)}`);
+  } finally {
+    await r.stop();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

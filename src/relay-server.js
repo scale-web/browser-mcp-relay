@@ -338,7 +338,14 @@ class RelayServer {
       // This call launched Brave and then failed: the launch is still news.
       // A NEW error — the thrown one may be shared (a spawn promise other
       // calls also await), and must not carry this call's notice to them.
-      if (call.launchNotice) e = Object.assign(new Error(`${e.message}\n${call.launchNotice}`), { cause: e });
+      // The MCP SDK answers a thrown error with its message, code and data
+      // (shared/protocol.js _onrequest): the new one carries the code and data
+      // over, or the client would get -32603 and lose the data.
+      if (call.launchNotice) {
+        const withNotice = Object.assign(new Error(`${e.message}\n${call.launchNotice}`), { cause: e });
+        for (const k of ["code", "data"]) if (e[k] !== undefined) withNotice[k] = e[k];
+        e = withNotice;
+      }
       status = "error";
       const durationMs = Number(process.hrtime.bigint() - startHr) / 1_000_000;
       const responseEvent = {

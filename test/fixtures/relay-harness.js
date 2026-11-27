@@ -152,7 +152,13 @@ stubModule(path.join(SRC, "pool-shared.js"), {
   PORT_SCAN_END: 9349,
   SNAPSHOT_FILES: [],
   // $HARNESS_DIR/clone-mode makes the claim an ephemeral session clone.
-  claimSlotWithRetry: async () => (fs.existsSync(path.join(dir, "clone-mode"))
+  // $HARNESS_DIR/plainflags: the claim is a dir under the plain-flags profiles
+  // root (the only place that mode drives).
+  claimSlotWithRetry: async () => (fs.existsSync(path.join(dir, "plainflags"))
+    ? (fs.mkdirSync(path.join(dir, "cache", "profiles-plainflags", "harness"), { recursive: true }),
+      { dir: path.join(dir, "cache", "profiles-plainflags", "harness"), lock: null, role: "default",
+        release: () => { log("pool-released"); }, ephemeral: false, baseDir: null })
+    : fs.existsSync(path.join(dir, "clone-mode"))
     ? { dir: path.join(dir, "clone"), lock: null, role: "default", release: () => {},
       cleanup: () => { log("pool-released"); }, ephemeral: true, baseDir: path.join(dir, "profile") }
     : { dir: path.join(dir, "profile"), lock: null, role: "default",
@@ -167,6 +173,7 @@ stubModule(path.join(SRC, "pool-shared.js"), {
   },
   findBraveMainPid: () => null,
   sessionClonesRoot: () => path.join(dir, "clones"),
+  plainflagsProfilesRoot: () => path.join(dir, "cache", "profiles-plainflags"),
   userCacheRoot: () => path.join(dir, "cache"),
   cloneBelongsTo: () => false,
   // $HARNESS_DIR/attachable = {"pid":1,"port":N,"wsEndpoint":"ws://…"} makes
@@ -180,6 +187,32 @@ stubModule(path.join(SRC, "pool-shared.js"), {
   snapshotCookiesFrom: () => 0,
   snapshotDirsFrom: () => ({ copied: 0, total: 0, bytes: 0, elapsedMs: 0 }),
 });
+
+// $HARNESS_DIR/plainflags (with BROWSER_RELAY_PROFILE_MODE=plainflags in the
+// relay's env): the plain-flags relay runs against the fake Brave. Its test
+// fixture is in $HARNESS_DIR (no known accounts, an empty sign-in list, no
+// asks — never the repo's plainflags-signin.json or ~/.claude-asks), its
+// profiles root is $HARNESS_DIR/cache/profiles-plainflags, and the sign-in
+// guard's CDP side (layer 2, the watchdog, the launch clear) is a no-op —
+// there is no CDP endpoint to attach to. Layer 1 and the policy stay real.
+if (fs.existsSync(path.join(dir, "plainflags"))) {
+  const signinFile = path.join(dir, "plainflags-signin.json");
+  fs.writeFileSync(signinFile, JSON.stringify({ accounts: [] }));
+  const realMode = require(path.join(SRC, "plainflags-mode.js"));
+  stubModule(path.join(SRC, "plainflags-mode.js"), {
+    ...realMode,
+    testFixture: () => ({ accounts: [], signinFile, asksDir: path.join(dir, "no-asks") }),
+  });
+  const realGuard = require(path.join(SRC, "plainflags-signin-guard.js"));
+  stubModule(path.join(SRC, "plainflags-signin-guard.js"), {
+    ...realGuard,
+    installSigninGuard: async ({ wsEndpoint }) => {
+      log(`signin-guard-installed ${wsEndpoint}`);
+      return { alive: () => true, close: () => {}, recentlyBlocked: () => false, clearAccounts: async () => [], sweep: async () => [], stats: {} };
+    },
+    installSigninWatchdog: () => {},
+  });
+}
 
 stubModule(path.join(SCRIPTS, "patch-bdmcp-bundle.js"), { applyPatch: () => ({ patched: true }) });
 // $HARNESS_DIR/a76-unpatched: the A76 patch reports "not applied".
