@@ -69,7 +69,13 @@ process.stdin.on("data", (chunk) => {
     } else {
       result = {};
     }
-    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) + "\n");
+    // $HARNESS_DIR/call-delay-ms = N: tools/call answers N ms late — keeps a
+    // forwarded call in flight after its Brave launch (launch-notice.test.js).
+    let delay = 0;
+    if (msg.method === "tools/call") { try { delay = Number(fs.readFileSync(path.join(dir, "call-delay-ms"), "utf8")); } catch { /* none */ } }
+    const reply = JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) + "\n";
+    if (delay > 0) setTimeout(() => process.stdout.write(reply), delay);
+    else process.stdout.write(reply);
   }
 });
 process.stdin.on("end", () => process.exit(0));
