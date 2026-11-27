@@ -622,7 +622,13 @@ async function main() {
   }
   let signinReinstallPromise = null;
 
-  async function ensureBrave() {
+  /**
+   * `call` (optional, one object per tool call — relay-server.js): when THIS
+   * invocation starts a Brave LAUNCH (not an attach) that succeeds, the notice
+   * for that call's own result is set on `call.launchNotice`. A call that only
+   * awaits a launch another call started gets none (review of fc02bed, L1).
+   */
+  async function ensureBrave(call = null) {
     // BACKLOG "A Brave relaunched during a SIGTERM shutdown is never closed"
     // (spec v4 amendment 4): no launch or attach once shutdown has begun.
     if (relayShuttingDown) throw new Error("relay shutting down — not launching Brave");
@@ -647,6 +653,9 @@ async function main() {
       }
       return bridge;
     }
+    // Written only by the launch this invocation starts (the closure below):
+    // a call that awaits a launch another call started keeps null.
+    let launchNotice = null;
     if (!braveLaunchPromise) {
       braveLaunchPromise = (async () => {
         // ATTACH-FIRST (2026-07-06): if a live Brave already holds OUR
@@ -808,20 +817,21 @@ async function main() {
             bravePid,
           }, { force: true });
           // Field report 2026-11-26 (ask as-ops/ask-l2u2dx): a launch is a side
-          // effect of whatever tool call needed Brave. Say so in that call's
-          // result — a relay_status read before it said braveAlive:false, and
-          // on macOS the window opened in the background (openFirstWindow), so
-          // a person asked to sign in could not find it.
+          // effect of whatever tool call needed Brave. Say so in THAT call's
+          // result (never the shared notice queue, which the next call to
+          // return would take) — a relay_status read before it said
+          // braveAlive:false, and on macOS the window opened in the background
+          // (openFirstWindow), so a person asked to sign in could not find it.
           if (!l.attached) {
             const headless = RELAY_ENV.BROWSER_HEADLESS_ENABLE === "true";
-            pushNotice(
+            launchNotice = (
               `[browser-mcp-relay] Brave LAUNCHED for this call (pid ${bravePid || "unknown"}, ${mode} profile "${project}"); `
               + "a relay_status read before this call is out of date."
               + (headless
                 ? " This Brave is HEADLESS: it has no window, so no person can use it."
                 : process.platform === "darwin"
                   ? " Its window opened in the BACKGROUND without taking focus — it may be behind other windows or on another desktop Space. Tell the person that before asking them to use it (e.g. to sign in)."
-                  : ""),
+                  : "")
             );
           }
           // V1-5 (2026-06-01): invalidate the cached `bridge` when the
@@ -861,7 +871,9 @@ async function main() {
         throw e;
       });
     }
-    return await braveLaunchPromise;
+    const b = await braveLaunchPromise;
+    if (launchNotice && call) call.launchNotice = launchNotice;
+    return b;
   }
 
   /** Drop every reference to Brave handle `l` (it is closing or dead). */

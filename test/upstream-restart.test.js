@@ -457,10 +457,11 @@ test("§1c: the first tool result carries the mode as a separate LEADING text it
   try {
     await r.call();
     await r.call();
-    // The first call also launches Brave, which adds its own notice after the
-    // mode (test/launch-notice.test.js); the mode is announced exactly once.
-    assert.strictEqual(r.notices[0].filter((t) => /Browser profile:/.test(t)).length, 1, JSON.stringify(r.notices));
+    // The first call also launches Brave: exactly [mode, launch], in that
+    // order (test/launch-notice.test.js); nothing else.
+    assert.strictEqual(r.notices[0].length, 2, JSON.stringify(r.notices));
     assert.match(r.notices[0][0], /Browser profile: BASE profile/);
+    assert.match(r.notices[0][1], /Brave LAUNCHED for this call/);
     assert.deepStrictEqual(r.notices[1], [], "announced once per mode change, not on every result");
   } finally {
     await r.stop();

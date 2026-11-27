@@ -85,3 +85,67 @@ test("an ATTACH to an existing Brave is not announced as a launch", T, async () 
     await r.stop();
   }
 });
+
+// Review of fc02bed, L1: the notice belongs to the call that launched, not to
+// whichever call returns next.
+test("parallel calls: only the call that launched Brave carries the notice, even when another returns first", T, async () => {
+  // Upstream answers late, so navigation_go-to is still in flight AFTER its
+  // launch completed while relay_status returns (the reviewer's probe).
+  const r = await startRelay({ idleMinutes: "0", files: { "call-delay-ms": "1500" } });
+  try {
+    const nav = tool(r, "navigation_go-to", { url: "about:blank" });
+    const { waitFor } = require("./helpers/reaper-relay.js");
+    await waitFor(() => launches(r.dir).length === 1, 5000, "the launch to complete");
+    const st = await tool(r, "relay_status");
+    assert.strictEqual(JSON.parse(st.text).braveAlive, true, "precondition: relay_status answered after the launch, before the launching call returned");
+    assert.deepStrictEqual(launchNotices(st.notices), [], "relay_status launched nothing and must not carry the notice");
+    const navRes = await nav;
+    assert.strictEqual(launches(r.dir).length, 1);
+    assert.strictEqual(launchNotices(navRes.notices).length, 1, `the launching call must carry it; got: ${JSON.stringify(navRes.notices)}`);
+
+    // Two browser calls race one launch: exactly one of them started it.
+    fs.rmSync(path.join(r.dir, "call-delay-ms"));
+    await r.killBrave();
+    const [a, b] = await Promise.all([tool(r, "tabs_list"), tool(r, "tabs_list")]);
+    assert.strictEqual(launches(r.dir).length, 2, "precondition: one relaunch shared by both calls");
+    assert.strictEqual(launchNotices(a.notices).length + launchNotices(b.notices).length, 1,
+      `exactly one call carries the notice; got ${JSON.stringify([a.notices, b.notices])}`);
+  } finally {
+    await r.stop();
+  }
+});
+
+test("a call that launches Brave and then fails carries the notice in its error; the next call does not", T, async () => {
+  const r = await startRelay({ idleMinutes: "0", extraEnv: { BROWSER_RELAY_UPSTREAM_PATH: "/nonexistent/relay-test-upstream.js" } });
+  try {
+    await assert.rejects(
+      r.request("tools/call", { name: "navigation_go-to", arguments: { url: "about:blank" } }),
+      (e) => {
+        assert.match(e.message, /no file at that path/, "precondition: the upstream spawn failed after the launch");
+        assert.match(e.message, /Brave LAUNCHED for this call/);
+        return true;
+      },
+    );
+    assert.strictEqual(launches(r.dir).length, 1, "precondition: Brave was launched before the failure");
+    const list = await tool(r, "tabs_list");
+    assert.strictEqual(launches(r.dir).length, 1, "precondition: tabs_list launched nothing");
+    assert.deepStrictEqual(launchNotices(list.notices), [], "a call that launched nothing must not carry the notice");
+  } finally {
+    await r.stop();
+  }
+});
+
+test("two calls failing on ONE shared upstream-spawn error: only the launcher's error carries the notice", T, async () => {
+  const r = await startRelay({ idleMinutes: "0", extraEnv: { BROWSER_RELAY_UPSTREAM_PATH: "/nonexistent/relay-test-upstream.js" } });
+  try {
+    const send = () => r.request("tools/call", { name: "navigation_go-to", arguments: { url: "about:blank" } })
+      .then(() => assert.fail("precondition: the upstream spawn must fail"), (e) => e.message);
+    const msgs = await Promise.all([send(), send()]);
+    assert.strictEqual(launches(r.dir).length, 1, "precondition: one launch shared by both calls");
+    for (const m of msgs) assert.match(m, /no file at that path/, "precondition: both failed on the upstream spawn");
+    assert.strictEqual(msgs.filter((m) => /Brave LAUNCHED/.test(m)).length, 1,
+      `exactly one error (the launcher's) carries the notice; got ${JSON.stringify(msgs)}`);
+  } finally {
+    await r.stop();
+  }
+});

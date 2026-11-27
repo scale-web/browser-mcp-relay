@@ -204,6 +204,10 @@ class RelayServer {
     let status = "ok";
     let response;
     let pinHold = null;
+    // This call's own facts from ensureBrave(): launchNotice when THIS call
+    // launched Brave (index.js). Not the shared takeNotices() queue, which the
+    // next call to return would take (review of fc02bed, L1).
+    const call = {};
     try {
       // Meta guard layer 1 (spec v4 §1d): refuse Meta URLs and Meta cookies
       // before any browser work — the agent gets the route, not a 403 page.
@@ -246,7 +250,7 @@ class RelayServer {
       if (!blocked && !lockRefusal && this.policy) {
         pre = await this.policy.beforeCall(name, args || {}, {
           ensureBrave: async () => {
-            if (this.ensureBrave && (!isOwn || own.needsBrave)) await this.ensureBrave();
+            if (this.ensureBrave && (!isOwn || own.needsBrave)) await this.ensureBrave(call);
             // Review r1 L2: the policy checks upstream's page next (plain-flags'
             // field check): pin it to the selected tab first — a restarted
             // upstream is on a fresh blank of its own.
@@ -268,7 +272,7 @@ class RelayServer {
         // Own-tool handlers read globalThis.__relayBridge. ensureBrave
         // populates that — except for tools that never touch the browser
         // (needsBrave: false, e.g. relay_status), which must not launch one.
-        if (this.ensureBrave && own.needsBrave) await this.ensureBrave();
+        if (this.ensureBrave && own.needsBrave) await this.ensureBrave(call);
         try {
           // The MCP SDK's per-request abort signal (fires when the client cancels or
           // disconnects); download_capture uses it to give up a queued call unclicked.
@@ -287,7 +291,7 @@ class RelayServer {
         // upstream, which pins a fresh page and clears the old desync.
         const { args: fwdArgs, optIn } = sync.stripOptIn(args);
         const guarded = sync.isGuarded(name);
-        if (this.ensureBrave) await this.ensureBrave();
+        if (this.ensureBrave) await this.ensureBrave(call);
         const upstream = await this.getUpstream();
         // A76: read the patch status only now — ensureBrave()/getUpstream()
         // may just have (re)spawned upstream, which re-runs the patch.
@@ -319,6 +323,7 @@ class RelayServer {
       if (this.policy && !blocked && !lockRefusal && !(pre && pre.refusal)) response = await this.policy.afterCall(name, response);
       if (response && response.isError) status = "error";
       const notices = response && Array.isArray(response.content) ? this.takeNotices() : [];
+      if (call.launchNotice && response && Array.isArray(response.content)) notices.push(call.launchNotice);
       if (notices.length > 0) {
         response = { ...response, content: [...notices.map((text) => ({ type: "text", text })), ...response.content] };
       }
@@ -330,6 +335,10 @@ class RelayServer {
       if (this.policy && typeof this.policy.filterThrown === "function") {
         try { e = await this.policy.filterThrown(name, e0); } catch { e = new Error("[mcp-relay] the call failed (its error was withheld: the plain-flags filter failed)"); }
       }
+      // This call launched Brave and then failed: the launch is still news.
+      // A NEW error — the thrown one may be shared (a spawn promise other
+      // calls also await), and must not carry this call's notice to them.
+      if (call.launchNotice) e = Object.assign(new Error(`${e.message}\n${call.launchNotice}`), { cause: e });
       status = "error";
       const durationMs = Number(process.hrtime.bigint() - startHr) / 1_000_000;
       const responseEvent = {
