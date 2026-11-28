@@ -825,7 +825,8 @@ async function main() {
           if (!l.attached) {
             const headless = RELAY_ENV.BROWSER_HEADLESS_ENABLE === "true";
             launchNotice = (
-              `[browser-mcp-relay] Brave LAUNCHED for this call (pid ${bravePid || "unknown"}, ${mode} profile "${project}"); `
+              // Plain-flags: name that profile, as its mode line does — not base/clone.
+              `[browser-mcp-relay] Brave LAUNCHED for this call (pid ${bravePid || "unknown"}, ${plain ? "PLAIN-FLAGS" : mode} profile "${project}"); `
               + "a relay_status read before this call is out of date."
               + (headless
                 ? " This Brave is HEADLESS: it has no window, so no person can use it."

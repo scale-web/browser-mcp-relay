@@ -52,6 +52,7 @@ test("the call that launches Brave says so; a relay_status read before it is cal
     const ln = launchNotices(list.notices);
     assert.strictEqual(ln.length, 1, `the launching call must carry exactly one launch notice; got: ${JSON.stringify(list.notices)}`);
     assert.match(ln[0], /relay_status read before this call is out of date/);
+    assert.match(ln[0], /, base profile "/, "the default relay names its own profile kind");
     if (process.platform === "darwin") assert.match(ln[0], /BACKGROUND/, "macOS: the window opens without focus — say so");
 
     const st1 = JSON.parse((await tool(r, "relay_status")).text);
@@ -249,6 +250,8 @@ test("plain-flags relay: the call that launches its Brave says so, own tool and 
     const ln = launchNotices(list.notices);
     assert.strictEqual(ln.length, 1, `the launching call must carry exactly one launch notice; got: ${JSON.stringify(list.notices)}`);
     assert.match(ln[0], /relay_status read before this call is out of date/);
+    assert.match(ln[0], /, PLAIN-FLAGS profile "/, `the notice names the plain-flags profile; got: ${ln[0]}`);
+    assert.doesNotMatch(ln[0], /\bbase\b/, `the plain-flags notice must not call it the base profile; got: ${ln[0]}`);
 
     const again = await tool(r, "tabs_list");
     assert.strictEqual(launches(r.dir).length, 1);
@@ -259,6 +262,7 @@ test("plain-flags relay: the call that launches its Brave says so, own tool and 
     const nav = await tool(r, "navigation_go-to", { url: "about:blank" });
     assert.strictEqual(launches(r.dir).length, 2, "precondition: the forwarded call relaunched Brave");
     assert.strictEqual(launchNotices(nav.notices).length, 1, `the relaunching forwarded call must carry the notice; got: ${JSON.stringify(nav)}`);
+    assert.match(launchNotices(nav.notices)[0], /, PLAIN-FLAGS profile "/);
   } finally {
     await r.stop();
     fs.rmSync(home, { recursive: true, force: true });
