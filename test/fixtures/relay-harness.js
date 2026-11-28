@@ -153,11 +153,16 @@ stubModule(path.join(SRC, "pool-shared.js"), {
   SNAPSHOT_FILES: [],
   // $HARNESS_DIR/clone-mode makes the claim an ephemeral session clone.
   // $HARNESS_DIR/plainflags: the claim is a dir under the plain-flags profiles
-  // root (the only place that mode drives).
+  // root (the only place that mode drives); with clone-mode too, a session
+  // clone of it under the plain-flags clones root.
   claimSlotWithRetry: async () => (fs.existsSync(path.join(dir, "plainflags"))
-    ? (fs.mkdirSync(path.join(dir, "cache", "profiles-plainflags", "harness"), { recursive: true }),
-      { dir: path.join(dir, "cache", "profiles-plainflags", "harness"), lock: null, role: "default",
-        release: () => { log("pool-released"); }, ephemeral: false, baseDir: null })
+    ? (fs.existsSync(path.join(dir, "clone-mode"))
+      ? (fs.mkdirSync(path.join(dir, "cache", "session-clones-plainflags", "harness-p1"), { recursive: true }),
+        { dir: path.join(dir, "cache", "session-clones-plainflags", "harness-p1"), lock: null, role: "default", release: () => {},
+          cleanup: () => { log("pool-released"); }, ephemeral: true, baseDir: path.join(dir, "cache", "profiles-plainflags", "harness") })
+      : (fs.mkdirSync(path.join(dir, "cache", "profiles-plainflags", "harness"), { recursive: true }),
+        { dir: path.join(dir, "cache", "profiles-plainflags", "harness"), lock: null, role: "default",
+          release: () => { log("pool-released"); }, ephemeral: false, baseDir: null }))
     : fs.existsSync(path.join(dir, "clone-mode"))
     ? { dir: path.join(dir, "clone"), lock: null, role: "default", release: () => {},
       cleanup: () => { log("pool-released"); }, ephemeral: true, baseDir: path.join(dir, "profile") }

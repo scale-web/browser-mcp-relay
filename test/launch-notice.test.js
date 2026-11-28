@@ -306,3 +306,36 @@ test("a launching call's noticed error copies code/data from the FILTERED error:
     return true;
   });
 });
+
+// Check of 6cca1a5, LOW: a plain-flags session on a temporary clone keeps the
+// word "clone" in every launch notice (its sign-ins end with the session; the
+// one-time CLONE mode notice may be far behind it).
+test("plain-flags clone: the launch notice says PLAIN-FLAGS clone profile, on relaunch too", T, async () => {
+  const os = require("node:os");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "relay-pf-home-"));
+  const r = await startRelay({
+    idleMinutes: "0",
+    files: { plainflags: "", "clone-mode": "", "fake-pages": JSON.stringify(["about:blank"]) },
+    extraEnv: { BROWSER_RELAY_PROFILE_MODE: "plainflags", HOME: home },
+  });
+  try {
+    const st0 = JSON.parse((await tool(r, "relay_status")).text);
+    assert.strictEqual(st0.profileMode, "plainflags", "precondition: the plain-flags relay");
+    assert.match(r.stderr(), /ephemeral session clone/, "precondition: the claim is a session clone");
+    const list = await tool(r, "tabs_list");
+    assert.strictEqual(launches(r.dir).length, 1, "precondition: tabs_list launched Brave");
+    const ln = launchNotices(list.notices);
+    assert.strictEqual(ln.length, 1, `exactly one launch notice; got ${JSON.stringify(list.notices)}`);
+    assert.match(ln[0], /, PLAIN-FLAGS clone profile "harness"/, `got: ${ln[0]}`);
+
+    await r.killBrave();
+    const nav = await tool(r, "navigation_go-to", { url: "about:blank" });
+    assert.strictEqual(launches(r.dir).length, 2, "precondition: the forwarded call relaunched Brave");
+    const ln2 = launchNotices(nav.notices);
+    assert.strictEqual(ln2.length, 1, `got ${JSON.stringify(nav.notices)}`);
+    assert.match(ln2[0], /, PLAIN-FLAGS clone profile "harness"/, `got: ${ln2[0]}`);
+  } finally {
+    await r.stop();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
