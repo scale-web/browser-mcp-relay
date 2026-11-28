@@ -264,3 +264,41 @@ test("plain-flags relay: the call that launches its Brave says so, own tool and 
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+// Review of e5a7247, LOW: the copy reads the error AFTER the policy's
+// filterThrown replaced it, never the raw one. Plain-flags' filterThrown keeps
+// only `code` (upstream's data can carry an unscrubbed URL): a launching
+// call's noticed error must not bring the raw data back.
+test("a launching call's noticed error copies code/data from the FILTERED error: data the policy withheld stays withheld", T, async () => {
+  const { RelayServer } = require("../src/relay-server.js");
+  const NOTE = `${NOTICE} Brave LAUNCHED for this call (test)`;
+  const raw = Object.assign(new Error("upstream failed at https://app.example.test/x?token=SECRET"),
+    { code: -32050, data: { url: "https://app.example.test/x?token=SECRET" } });
+  let launched = false;
+  const relay = new RelayServer({
+    getUpstream: async () => ({
+      request: async (method) => {
+        if (method === "tools/call") throw raw;
+        throw new Error(`unexpected method ${method}`);
+      },
+      close() {},
+    }),
+    ensureBrave: async (call) => { if (!launched) { launched = true; if (call) call.launchNotice = NOTE; } },
+    // The shape of plain-flags' filterThrown: a new Error, message scrubbed, code only.
+    policy: {
+      filterToolsList: (t) => t,
+      beforeCall: async (name, args, ctx) => { await ctx.ensureBrave(); return { args }; },
+      afterCall: async (name, response) => response,
+      filterThrown: async (name, err) => Object.assign(new Error("[mcp-relay] the call failed (filtered)"), { code: err.code }),
+    },
+  });
+  await assert.rejects(relay.handleToolsCall({ name: "navigation_go-to", arguments: { url: "about:blank" } }), (e) => {
+    assert.ok(launched, "precondition: this call launched Brave");
+    assert.strictEqual(e.message, `[mcp-relay] the call failed (filtered)\n${NOTE}`, "the filtered message plus the notice");
+    assert.strictEqual(e.code, -32050, "the code the filter kept is carried over");
+    assert.strictEqual(e.data, undefined, "data the filter withheld must not come back from the raw error");
+    assert.ok(!("data" in e), "no data key at all");
+    assert.ok(!JSON.stringify({ m: e.message, d: e.data }).includes("token=SECRET"));
+    return true;
+  });
+});
