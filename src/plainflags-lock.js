@@ -518,7 +518,8 @@ function createCdpReader({ frameTimeoutMs = FRAME_TIMEOUT_MS, tabTimeoutMs = tab
     //  - a frame whose page refuses framing (X-Frame-Options / CSP frame-ancestors): Playwright lists "", CDP shows
     //    Chrome's own error page, chrome-error://chromewebdata/ (Shopify's checkout editor preview, ask as-ops/ask-nisdfh).
     // So such pages (Shopify's checkout editor, sign-in widgets, rich editors) failed closed beside any empty
-    // password field. Exact matches are made first; then each "" frame takes one "about:srcdoc" left over, and each
+    // password field. Exact matches are made first; then each "" frame takes one "about:srcdoc" left over (failing that, one
+    // chrome-error://chromewebdata/), and each
     // "about:blank" frame one left-over URL equal to its parent frame's. Counts still have to match: a frame with
     // no described frame left stays unreadable.
     const leftover = [];
