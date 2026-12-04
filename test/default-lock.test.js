@@ -704,4 +704,18 @@ test("2026-12-04 recovery (review round 2): the 10 minutes are counted PER TAB â
   q.set(FAIL_CLOSED(q));
   await q.lock.probe();
   assert.ok((await q.policy.beforeCall("tabs_close", { index: 1 })).refusal, "readable once: the clock restarts");
+  // ... and so does a tab that moves to ANOTHER page while still failing closed (review LOW)
+  const w = recoveryRig();
+  w.set(FAIL_CLOSED(w));
+  await w.lock.probe();
+  w.later(RECOVERY_AFTER_MS);
+  w.A.url = () => "https://other-signin.example/login";
+  w.set(FAIL_CLOSED(w));
+  await w.lock.probe();
+  assert.ok((await w.policy.beforeCall("tabs_close", { index: 1 })).refusal, "a new page in the same tab: the clock restarts");
+  w.A.url = () => "https://other-signin.example/login?step=2#x";
+  w.set(FAIL_CLOSED(w));
+  w.later(RECOVERY_AFTER_MS);
+  await w.lock.probe();
+  assert.deepStrictEqual(await w.policy.beforeCall("tabs_close", { index: 1 }), { args: { index: 1 } }, "a ?query / #hash change is the same page");
 });

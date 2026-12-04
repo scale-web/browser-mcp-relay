@@ -569,7 +569,7 @@ function createLock({ getContext, accounts = KNOWN_ACCOUNTS, notice = () => {}, 
   let state = { locked: false, reason: null, since: null, checkedAt: null, filled: 0, seen: 0, unreadable: 0, ...(dflt ? { sessionFilled: 0 } : {}) };
   const tabMemory = new Map(); // tab key → { url: pageKey, seen }
   let current = null; // default mode: the open lock episode { reason, kinds, tabs, host, at }
-  let failClosed = new Map(); // tab key (Playwright page) → when (ms) it FIRST failed closed, kept while every probe since has (rule 3 / a stale world)
+  let failClosed = new Map(); // tab key (Playwright page) → { at: when (ms) it FIRST failed closed on this page, page: pageKey }, kept while every probe since has (rule 3 / a stale world)
 
   async function probe() {
     const started = Date.now();
@@ -592,7 +592,7 @@ function createLock({ getContext, accounts = KNOWN_ACCOUNTS, notice = () => {}, 
     const filledTabs = []; // hosts of the tabs holding a filled secret (episode log)
     const closedTabs = []; // hosts of the tabs that failed closed (episode log)
     const kinds = new Set();
-    const failedNow = new Set();
+    const failedNow = new Map(); // tab key → its page (origin + path)
     for (const t of tabs) {
       present.add(t.key);
       let seen = 0;
@@ -616,7 +616,7 @@ function createLock({ getContext, accounts = KNOWN_ACCOUNTS, notice = () => {}, 
       const seenHere = seen > 0 || (samePage && mem.seen);
       if (!reason && urlRules && matchSignInPage(t.url, accounts)) reason = `a tab is on a known account's sign-in page (${hostOf(t.url)})`;
       // Round 5 item 1: a frame whose probe world could not be verified locks its tab outright.
-      if (stale > 0 || (unreadable > 0 && (seenHere || signInFrame))) { closedTabs.push(hostOf(t.url)); failedNow.add(t.key); }
+      if (stale > 0 || (unreadable > 0 && (seenHere || signInFrame))) { closedTabs.push(hostOf(t.url)); failedNow.set(t.key, pageKey(t.url)); }
       if (!reason && stale > 0) reason = `${stale} frame(s) of a tab could not be read in a verified isolated world — fail closed`;
       if (!reason && unreadable > 0 && (seenHere || signInFrame)) {
         reason = `${unreadable} frame(s) of a tab could not be read while ${signInFrame ? `a sign-in frame (${signInFrame}) is open there` : "a password field was seen there"} — fail closed`;
@@ -632,7 +632,8 @@ function createLock({ getContext, accounts = KNOWN_ACCOUNTS, notice = () => {}, 
     if (!reason && readFailed && [...tabMemory.values()].some((m) => m.seen)) reason = "the tabs could not be read while a password field was seen — fail closed";
     const locked = reason !== null;
     const t0 = clock();
-    failClosed = new Map([...failedNow].map((k) => [k, failClosed.has(k) ? failClosed.get(k) : t0]));
+    // The clock restarts when the tab is on another page (low round: a navigation in a stuck tab inherited its time).
+    failClosed = new Map([...failedNow].map(([k, pg]) => { const was = failClosed.get(k); return [k, was && was.page === pg ? was : { at: t0, page: pg }]; }));
     const now = new Date().toISOString();
     if (locked !== state.locked) {
       const tag = dflt ? "" : "PLAIN-FLAGS: ";
@@ -667,7 +668,7 @@ function createLock({ getContext, accounts = KNOWN_ACCOUNTS, notice = () => {}, 
   // failedClosedSince(page): when (ms, the lock's clock) THIS tab first failed closed — a frame it could not read
   // beside a seen secret field, or a stale world — on every probe since; null when the last probe did not. The
   // default policy lets such a tab be closed once it has failed closed long enough with no typed secret readable.
-  const failedClosedSince = (page) => (failClosed.has(page) ? failClosed.get(page) : null);
+  const failedClosedSince = (page) => (failClosed.has(page) ? failClosed.get(page).at : null);
   return { probe, status: () => ({ ...state }), failedClosedSince, now: clock, EXEMPT, LOCK_TEXT: lockText };
 }
 
