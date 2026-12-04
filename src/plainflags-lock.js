@@ -84,6 +84,7 @@ const LOCK_TEXT =
 const DEFAULT_LOCK_TEXT =
   "Locked: a password or one-time code typed on this page (Trevor may be signing in). Tools resume when the field is empty, or holds only a value this session filled.";
 const FRAME_TIMEOUT_MS = 2500;
+const SRCDOC_URL = "about:srcdoc"; // how CDP describes a srcdoc iframe that Playwright may list as ""
 const SESSION_FILLS_MAX = 50;
 const SESSION_FILLS_TTL_MS = 30 * 60 * 1000;
 const SESSION_FILLS_MIN = 6; // characters (A77 fix 2)
@@ -489,12 +490,23 @@ function createCdpReader({ frameTimeoutMs = FRAME_TIMEOUT_MS, tabTimeoutMs = tab
       }
       return false;
     };
+    // 2026-12-04 (ask as-ops/ask-psduma): Playwright lists a SANDBOXED srcdoc iframe with url "" while CDP's frame
+    // tree describes it as "about:srcdoc" — measured on a real Brave, the frame read fine — so a page with such
+    // frames (Shopify's checkout editor, sign-in widgets) failed closed beside any empty password field. Exact
+    // matches are made first; then each "" frame takes one "about:srcdoc" left over. Counts still have to match:
+    // a "" frame with no described frame left stays unreadable.
+    const leftover = [];
     for (const pf of page.frames()) {
       if (skipped.includes(pf)) continue;
       let url = "";
       try { url = pf.url(); } catch { /* detached */ }
       if (inFailed(pf)) { frames.push({ url, result: null }); continue; }
       const k = described.indexOf(url);
+      if (k >= 0) { described.splice(k, 1); continue; }
+      leftover.push(url);
+    }
+    for (const url of leftover) {
+      const k = url === "" ? described.indexOf(SRCDOC_URL) : -1;
       if (k >= 0) { described.splice(k, 1); continue; }
       frames.push({ url, result: null }); // no session described this frame
     }
@@ -549,6 +561,7 @@ function createLock({ getContext, accounts = KNOWN_ACCOUNTS, notice = () => {}, 
   let state = { locked: false, reason: null, since: null, checkedAt: null, filled: 0, seen: 0, unreadable: 0, ...(dflt ? { sessionFilled: 0 } : {}) };
   const tabMemory = new Map(); // tab key → { url: pageKey, seen }
   let current = null; // default mode: the open lock episode { reason, kinds, tabs, host, at }
+  let failClosed = new Set(); // the tab keys (Playwright pages) the last probe failed closed (rule 3 / a stale world)
 
   async function probe() {
     const started = Date.now();
@@ -571,6 +584,7 @@ function createLock({ getContext, accounts = KNOWN_ACCOUNTS, notice = () => {}, 
     const filledTabs = []; // hosts of the tabs holding a filled secret (episode log)
     const closedTabs = []; // hosts of the tabs that failed closed (episode log)
     const kinds = new Set();
+    const failedNow = new Set();
     for (const t of tabs) {
       present.add(t.key);
       let seen = 0;
@@ -594,7 +608,7 @@ function createLock({ getContext, accounts = KNOWN_ACCOUNTS, notice = () => {}, 
       const seenHere = seen > 0 || (samePage && mem.seen);
       if (!reason && urlRules && matchSignInPage(t.url, accounts)) reason = `a tab is on a known account's sign-in page (${hostOf(t.url)})`;
       // Round 5 item 1: a frame whose probe world could not be verified locks its tab outright.
-      if (stale > 0 || (unreadable > 0 && (seenHere || signInFrame))) closedTabs.push(hostOf(t.url));
+      if (stale > 0 || (unreadable > 0 && (seenHere || signInFrame))) { closedTabs.push(hostOf(t.url)); failedNow.add(t.key); }
       if (!reason && stale > 0) reason = `${stale} frame(s) of a tab could not be read in a verified isolated world — fail closed`;
       if (!reason && unreadable > 0 && (seenHere || signInFrame)) {
         reason = `${unreadable} frame(s) of a tab could not be read while ${signInFrame ? `a sign-in frame (${signInFrame}) is open there` : "a password field was seen there"} — fail closed`;
@@ -609,6 +623,7 @@ function createLock({ getContext, accounts = KNOWN_ACCOUNTS, notice = () => {}, 
     if (filled > 0) reason = dflt ? "a password / one-time-code field on a tab holds a value this session did not fill" : "a password / one-time-code field on a tab holds a value";
     if (!reason && readFailed && [...tabMemory.values()].some((m) => m.seen)) reason = "the tabs could not be read while a password field was seen — fail closed";
     const locked = reason !== null;
+    failClosed = failedNow;
     const now = new Date().toISOString();
     if (locked !== state.locked) {
       const tag = dflt ? "" : "PLAIN-FLAGS: ";
@@ -640,7 +655,9 @@ function createLock({ getContext, accounts = KNOWN_ACCOUNTS, notice = () => {}, 
     return state;
   }
 
-  return { probe, status: () => ({ ...state }), EXEMPT, LOCK_TEXT: lockText };
+  // failedClosed(page): did the last probe fail THIS tab closed (a frame it could not read beside a seen secret
+  // field, or a stale world)? The default policy lets such a tab be closed while no typed secret is on any tab.
+  return { probe, status: () => ({ ...state }), failedClosed: (page) => failClosed.has(page), EXEMPT, LOCK_TEXT: lockText };
 }
 
 module.exports = {

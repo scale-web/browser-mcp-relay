@@ -13,7 +13,7 @@ const os = require("node:os");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const { createLock, createSessionFills, secretProbe, DEFAULT_LOCK_TEXT, LOCK_TEXT } = require("../src/plainflags-lock.js");
-const { createDefaultLockPolicy, screenshotFiles } = require("../src/default-lock.js");
+const { createDefaultLockPolicy, screenshotFiles, RECOVERY_HINT } = require("../src/default-lock.js");
 const { RelayServer } = require("../src/relay-server.js");
 const requestBodyFilter = require("../src/request-body-filter.js");
 const sync = require("../src/own-tools/_upstream-sync.js");
@@ -594,4 +594,57 @@ test("A77 round 5 (generated): every casing of bypass (2^6) and compass (2^7) ×
   }
   assert.strictEqual(n, (64 + 128) * 10 * 4);
   assert.deepStrictEqual(bad.slice(0, 20), [], `${bad.length} mismatches`);
+});
+
+// ── 2026-12-04 (ask as-ops/ask-psduma): recovering from a FAIL-CLOSED lock ─────
+
+function recoveryRig() {
+  const A = { name: "A", url: () => "https://seller.example/login" };
+  const B = { name: "B", url: () => "https://b.example/" };
+  const pages = [B, A];
+  let tabs = [];
+  const set = (aFrames) => { tabs = [{ key: A, url: A.url(), frames: aFrames }, { key: B, url: B.url(), frames: [{ url: B.url(), result: { seen: 0, filled: 0 } }] }]; };
+  const getContext = () => ({ pages: () => pages });
+  const lock = createLock({ getContext, accounts: [], mode: "default", readTabs: async () => ({ tabs }) });
+  const policy = createDefaultLockPolicy({ getContext, lock });
+  return { A, B, pages, set, lock, policy };
+}
+
+test("2026-12-04 recovery: a FAIL-CLOSED lock (an unreadable frame beside an EMPTY password field) lets the session close exactly that tab and open a blank one — nothing else; the refusal says how", async () => {
+  const r = recoveryRig();
+  r.set([{ url: r.A.url(), result: { seen: 1, filled: 0 } }, { url: "", result: null }]);
+  assert.strictEqual((await r.lock.probe()).locked, true);
+  assert.deepStrictEqual(await r.policy.beforeCall("tabs_close", { index: 1 }), { args: { index: 1 } }, "the tab the lock failed closed");
+  const other = await r.policy.beforeCall("tabs_close", { index: 0 });
+  assert.ok(other.refusal && other.refusal.content[0].text.endsWith(RECOVERY_HINT), "another tab: refused, with the hint");
+  for (const bad of [{ index: 2 }, { index: -1 }, { index: "1" }, {}]) assert.ok((await r.policy.beforeCall("tabs_close", bad)).refusal, JSON.stringify(bad));
+  assert.deepStrictEqual(await r.policy.beforeCall("tabs_new", {}), { args: {} }, "a blank tab");
+  assert.ok(!(await r.policy.beforeCall("tabs_new", { url: "about:blank" })).refusal);
+  assert.ok((await r.policy.beforeCall("tabs_new", { url: "https://x.example/" })).refusal, "a tab WITH a url: refused");
+  for (const n of ["navigation_go-to", "a11y_take-aria-snapshot", "content_take-screenshot", "tabs_select", "interaction_click"]) {
+    const x = await r.policy.beforeCall(n, {});
+    assert.ok(x.refusal && x.refusal.content[0].text.startsWith(`[mcp-relay] ${DEFAULT_LOCK_TEXT} (`) && x.refusal.content[0].text.endsWith(RECOVERY_HINT), n);
+  }
+  // the after-call probe still decides: while still locked, even tabs_close's own result is withheld (with the hint)
+  const held = await r.policy.afterCall("tabs_close", { content: [{ type: "text", text: "{\"closed\":1}" }] });
+  assert.ok(held.isError && held.content[0].text.includes("withheld") && held.content[0].text.endsWith(RECOVERY_HINT));
+  // the tab closes: unlocked, results flow again
+  r.pages.splice(1, 1);
+  r.set = null;
+  const lock2Tabs = [{ key: r.B, url: r.B.url(), frames: [{ url: r.B.url(), result: { seen: 0, filled: 0 } }] }];
+  const lock2 = createLock({ getContext: () => ({ pages: () => r.pages }), accounts: [], mode: "default", readTabs: async () => ({ tabs: lock2Tabs }) });
+  assert.strictEqual((await lock2.probe()).locked, false);
+});
+
+test("2026-12-04 recovery: NO way out while a TYPED secret is readable anywhere — tabs_close of the failed tab and a blank tabs_new are refused, without the hint; a failed probe never qualifies either", async () => {
+  const r = recoveryRig();
+  r.set([{ url: r.A.url(), result: { seen: 1, filled: 1 } }, { url: "", result: null }]);
+  assert.strictEqual((await r.lock.probe()).locked, true);
+  for (const [n, a] of [["tabs_close", { index: 1 }], ["tabs_new", {}]]) {
+    const x = await r.policy.beforeCall(n, a);
+    assert.ok(x.refusal && !x.refusal.content[0].text.includes(RECOVERY_HINT), n);
+  }
+  const broken = createDefaultLockPolicy({ getContext: () => ({ pages: () => r.pages }), lock: { probe: async () => { throw new Error("boom"); }, failedClosed: () => true, LOCK_TEXT: DEFAULT_LOCK_TEXT } });
+  assert.ok((await broken.beforeCall("tabs_close", { index: 1 })).refusal, "probe failed: fail closed, no recovery");
+  assert.ok((await broken.beforeCall("tabs_new", {})).refusal);
 });
