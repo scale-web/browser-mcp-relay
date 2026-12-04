@@ -85,6 +85,7 @@ const DEFAULT_LOCK_TEXT =
   "Locked: a password or one-time code typed on this page (Trevor may be signing in). Tools resume when the field is empty, or holds only a value this session filled.";
 const FRAME_TIMEOUT_MS = 2500;
 const SRCDOC_URL = "about:srcdoc"; // how CDP describes a srcdoc iframe that Playwright may list as ""
+const ERROR_PAGE_URL = "chrome-error://chromewebdata/"; // how CDP describes a frame whose page refused framing (or failed to load) that Playwright lists as ""
 const noHash = (u) => String(u).split("#")[0]; // CDP gives a document.write frame its parent's url WITHOUT the #fragment
 const SESSION_FILLS_MAX = 50;
 const SESSION_FILLS_TTL_MS = 30 * 60 * 1000;
@@ -513,7 +514,9 @@ function createCdpReader({ frameTimeoutMs = FRAME_TIMEOUT_MS, tabTimeoutMs = tab
     };
     // 2026-12-04 (ask as-ops/ask-psduma), measured on a real Brave — each frame read fine, the URLs differ:
     //  - a SANDBOXED srcdoc iframe: Playwright lists "", CDP's tree says "about:srcdoc";
-    //  - a script-made iframe filled by document.write: Playwright lists "about:blank", CDP gives its PARENT's URL.
+    //  - a script-made iframe filled by document.write: Playwright lists "about:blank", CDP gives its PARENT's URL;
+    //  - a frame whose page refuses framing (X-Frame-Options / CSP frame-ancestors): Playwright lists "", CDP shows
+    //    Chrome's own error page, chrome-error://chromewebdata/ (Shopify's checkout editor preview, ask as-ops/ask-nisdfh).
     // So such pages (Shopify's checkout editor, sign-in widgets, rich editors) failed closed beside any empty
     // password field. Exact matches are made first; then each "" frame takes one "about:srcdoc" left over, and each
     // "about:blank" frame one left-over URL equal to its parent frame's. Counts still have to match: a frame with
@@ -536,7 +539,8 @@ function createCdpReader({ frameTimeoutMs = FRAME_TIMEOUT_MS, tabTimeoutMs = tab
     }
     for (const { url, parentUrl, directParentUrl } of leftover) {
       const pair = url === "" ? SRCDOC_URL : (url === "about:blank" && parentUrl ? noHash(parentUrl) : null);
-      const k = pair === null ? -1 : described.findIndex((d) => (url === "" ? d === pair : noHash(d) === pair));
+      let k = pair === null ? -1 : described.findIndex((d) => (url === "" ? d === pair : noHash(d) === pair));
+      if (k < 0 && url === "") k = described.indexOf(ERROR_PAGE_URL);
       if (k >= 0) { described.splice(k, 1); continue; }
       frames.push({ url, result: null, why: "not-described", parentUrl: directParentUrl }); // no session described this frame
     }
