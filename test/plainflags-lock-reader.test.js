@@ -327,7 +327,28 @@ test("2026-12-04 (fake CDP, ask as-ops/ask-iztgkc): each unreadable frame says w
   b.hangEval.add("HANG");
   const { tabs } = await createCdpReader({ frameTimeoutMs: 200 })(b.ctx, {});
   const why = Object.fromEntries(tabs[0].frames.filter((f) => !f.result).map((f) => [f.url, f.why + (f.parentUrl ? " <- " + f.parentUrl : "")]));
-  assert.deepStrictEqual(why, { "https://ghost.example/g": "not-described <- https://b.example/login", "https://oop.example/": "no-session", "https://hang.example/": "eval-timeout" }, JSON.stringify(tabs[0].frames));
+  assert.deepStrictEqual(why, { "https://ghost.example/g": "not-described <- https://b.example/login", "https://oop.example/": "attach-error", "https://hang.example/": "eval-timeout" }, JSON.stringify(tabs[0].frames));
+});
+
+test("2026-12-04 review (fake CDP): the failed step is named — a frame tree that hangs is setup-timeout (its session opened), and a phantom CDP frame no listed frame took is in the tab's unpaired list", async () => {
+  const b = fakeBrowser();
+  b.addFrame("TREE", "https://tree.example/", { oopif: true, hangTree: true });
+  b.phantoms.push({ id: "PH", url: "https://phantom.example/x" });
+  const { tabs } = await createCdpReader({ frameTimeoutMs: 200 })(b.ctx, {});
+  const why = Object.fromEntries(tabs[0].frames.filter((f) => !f.result).map((f) => [f.url, f.why]));
+  assert.strictEqual(why["https://tree.example/"], "setup-timeout", JSON.stringify(tabs[0].frames));
+  assert.deepStrictEqual(tabs[0].frames.unpaired, ["https://phantom.example/x"]);
+});
+
+test("2026-12-04 review: a tab whose read THROWS (not a timeout) is tab-error; one over its budget is tab-timeout", async () => {
+  const thrower = { pages: () => [{ url: () => "https://t.example/", isClosed: () => false, frames: () => { throw new Error("boom"); }, mainFrame: () => null }], newCDPSession: async () => { throw new Error("x"); } };
+  let { tabs } = await createCdpReader({ frameTimeoutMs: 100 })(thrower, {});
+  assert.strictEqual(tabs[0].frames.at(-1).why, "tab-error", JSON.stringify(tabs[0].frames));
+  const hung = { on() {}, send: () => new Promise(() => {}), detach: async () => {} };
+  const pg = { url: () => "https://t.example/", isClosed: () => false, frames: () => [], mainFrame: () => null };
+  const slow = { pages: () => [pg], newCDPSession: () => new Promise((r) => setTimeout(() => r(hung), 90)) }; // 90 ms + a 100 ms hung step > the 150 ms tab budget
+  ({ tabs } = await createCdpReader({ frameTimeoutMs: 100, tabTimeoutMs: 150 })(slow, {}));
+  assert.strictEqual(tabs[0].frames.at(-1).why, "tab-timeout", JSON.stringify(tabs[0].frames));
 });
 
 test("1c L4 (fake CDP): a newCDPSession that HANGS is bounded by the frame timeout (not the tab's) — that frame is unreadable, the tab fails closed, and a session that arrives late is detached", async () => {

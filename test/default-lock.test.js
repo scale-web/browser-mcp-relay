@@ -468,7 +468,7 @@ test("A77 round 2 (F2): an unreadable-frame lock logs reason \"unreadable\" with
   tabs = [{ key: "A", url: "https://a.example/f", frames: [{ url: "https://a.example/f", result: { seen: 0, filled: 0, own: 0, kinds: [] } }, { url: "https://pay.example/x", result: null }] }];
   assert.strictEqual((await lock.probe()).locked, true);
   // 2026-12-04 (ask as-ops/ask-iztgkc): an unreadable lock also names its frames â€” host only (the "/x" path is gone) and why
-  assert.deepStrictEqual(calls, [{ event: "lock", reason: "unreadable", kinds: [], tabs: 1, host: "a.example", frames: [{ host: "pay.example", why: "unknown" }] }]);
+  assert.deepStrictEqual(calls, [{ event: "lock", reason: "unreadable", kinds: [], tabs: 1, host: "a.example", frames: [{ host: "pay.example", why: "unknown" }], unpaired: [] }]);
   const plainCalls = [];
   const plain = createLock({ getContext: () => ({}), accounts: [], readTabs: async () => ({ tabs: [{ key: "P", url: "https://p.example/", frames: [{ url: "https://p.example/", result: { seen: 1, filled: 1 } }] }] }), episode: (e) => plainCalls.push(e) });
   assert.strictEqual((await plain.probe()).locked, true);
@@ -723,7 +723,8 @@ test("2026-12-04 recovery (review round 2): the 10 minutes are counted PER TAB â
 
 test("2026-12-04 (ask as-ops/ask-iztgkc): urlShape keeps a host or a scheme shape, never a path, query, fragment or data body", () => {
   const cases = [["https://checkout.pci.shopifyinc.com/build/x?card=1#f", "checkout.pci.shopifyinc.com"], ["", '""'], [null, '""'], ["about:blank", "about:blank"],
-    ["about:srcdoc", "about:srcdoc"], ["chrome-error://chromewebdata/", "chrome-error:"], ["data:text/html,<p>secret</p>", "data:"], ["blob:https://a.example/123", "blob:"], ["not a url", "?"]];
+    ["about:srcdoc", "about:srcdoc"], ["chrome-error://chromewebdata/", "chrome-error:"], ["data:text/html,<p>secret</p>", "data:"], ["blob:https://a.example/123", "blob:"], ["not a url", "?"],
+    ["https://user:pw@h.example/p?x=1", "h.example"], ["about:blank#x", "about:blank"], ["about:srcdoc#f", "about:srcdoc"], ["mypassword123:foo", "other:"], ["javascript:alert(1)", "javascript:"]];
   for (const [u, want] of cases) assert.strictEqual(urlShape(u), want, String(u));
 });
 
@@ -740,6 +741,7 @@ test("2026-12-04 (ask as-ops/ask-iztgkc): an unreadable lock's episode lists eac
     { url: "https://y.example/", result: null, why: "no-session" },
   ] }, { key: "B", url: "https://other.example/", frames: [{ url: "https://other.example/", result: { seen: 0, filled: 0 } }, { url: "https://z.example/", result: null, why: "eval-error" }] }];
   assert.strictEqual((await lock.probe()).locked, true);
+  assert.deepStrictEqual(calls.at(-1).unpaired, [], "the fake tabs carry no unpaired list");
   assert.deepStrictEqual(calls.at(-1).frames, [{ host: '""', why: "not-described", parent: "checkout.example" }, { host: "pci.example", why: "eval-timeout" }, { host: "x.example", why: "stale" }, { host: "y.example", why: "no-session" }], "tab B did not fail closed: its frame is not listed");
   const many = createLock({ getContext: () => ({}), accounts: [], mode: "default", episode: (e) => calls.push(e),
     readTabs: async () => ({ tabs: [{ key: "M", url: "https://m.example/", frames: [{ url: "https://m.example/", result: { seen: 1, filled: 0 } }, ...Array.from({ length: 14 }, (_, i) => ({ url: `https://f${i}.example/`, result: null, why: "eval-error" }))] }] }) });
@@ -749,4 +751,17 @@ test("2026-12-04 (ask as-ops/ask-iztgkc): an unreadable lock's episode lists eac
     readTabs: async () => ({ tabs: [{ key: "F", url: "https://f.example/", frames: [{ url: "https://f.example/", result: { seen: 1, filled: 1 } }, { url: "https://g.example/", result: null, why: "eval-error" }] }] }) });
   await filled.probe();
   assert.ok(!("frames" in calls.at(-1)), "a filled lock: no frames field");
+});
+
+test("2026-12-04 review (ask as-ops/ask-iztgkc): a not-described frame with no parent logs parent \"none\"; the tab's unpaired CDP urls are logged as shapes; a stale frame logs stale even with another why", async () => {
+  const calls = [];
+  let tabs = [{ key: "A", url: "https://a.example/", frames: [{ url: "https://a.example/", result: { seen: 1, filled: 0 } }] }];
+  const lock = createLock({ getContext: () => ({}), accounts: [], mode: "default", readTabs: async () => ({ tabs }), episode: (e) => calls.push(e) });
+  await lock.probe();
+  const fr = [{ url: "https://a.example/", result: { seen: 1, filled: 0 } }, { url: "about:blank", result: null, why: "not-described", parentUrl: null }, { url: "https://s.example/", result: null, stale: true, why: "eval-error" }];
+  fr.unpaired = ["https://c.example/deep/path?q=1", "about:srcdoc"];
+  tabs = [{ key: "A", url: "https://a.example/", frames: fr }];
+  await lock.probe();
+  assert.deepStrictEqual(calls.at(-1).frames, [{ host: "about:blank", why: "not-described", parent: "none" }, { host: "s.example", why: "stale" }]);
+  assert.deepStrictEqual(calls.at(-1).unpaired, ["c.example", "about:srcdoc"]);
 });

@@ -309,14 +309,15 @@ function withTimeout(p, ms, what = "frame probe") {
 
 /** 2026-12-04 (ask as-ops/ask-iztgkc, log-only): a frame's url reduced to what the episode log may hold — the host of an
  *  http(s) url, else only its scheme shape ("about:blank", "about:srcdoc", "chrome-error:", "data:", '""'); never a path. */
+const SHAPE_SCHEMES = new Set(["about", "blob", "chrome", "chrome-error", "chrome-extension", "data", "file", "javascript", "view-source"]);
 function urlShape(u) {
-  const s = String(u == null ? "" : u);
+  const s = String(u == null ? "" : u).split("#")[0];
   if (s === "") return '""';
   if (s === "about:blank" || s === "about:srcdoc") return s;
   const h = hostOf(s);
   if (h && /^https?:/i.test(s)) return h;
   const m = /^([a-z][a-z0-9+.-]*):/i.exec(s);
-  return m ? `${m[1].toLowerCase()}:` : "?";
+  return m ? (SHAPE_SCHEMES.has(m[1].toLowerCase()) ? `${m[1].toLowerCase()}:` : "other:") : "?";
 }
 
 function hostOf(u) {
@@ -367,11 +368,11 @@ function createCdpReader({ frameTimeoutMs = FRAME_TIMEOUT_MS, tabTimeoutMs = tab
       const msg = String((e && e.message) || e);
       if (msg === "new CDP session timed out") {
         p.then((s) => s.detach()).catch(() => {}); // a session that arrives late is detached, never used
-        return { failed: true };
+        return { failed: true, step: "attach-timeout" };
       }
       // An in-process frame has no session of its own (its parent's tree covers
       // it); any OTHER failure leaves the frame unread (round 6 item 5).
-      return IN_PROCESS.test(msg) ? { inProcess: true } : { failed: true };
+      return IN_PROCESS.test(msg) ? { inProcess: true } : { failed: true, step: "attach-error" };
     }
   }
 
@@ -455,7 +456,7 @@ function createCdpReader({ frameTimeoutMs = FRAME_TIMEOUT_MS, tabTimeoutMs = tab
     const skipped = children.filter(underChallenge);
     const targets = [page, ...children.filter((f) => !skipped.includes(f))];
     const byFrame = new Map(); // CDP frameId → { url, sessions: [{ session, live }] }
-    const failedTargets = new Set(); // Playwright frames whose own session or tree could not be had
+    const failedTargets = new Map(); // Playwright frames whose own session or tree could not be had → the step that failed (log-only)
     const ownSession = new Set(); // Playwright frames with a session of their own (out-of-process)
     // A77 fix 1: every target's session, Runtime and frame tree are had IN
     // PARALLEL (each step bounded), so N hung out-of-process frames cost one
@@ -468,12 +469,12 @@ function createCdpReader({ frameTimeoutMs = FRAME_TIMEOUT_MS, tabTimeoutMs = tab
         const live = await withTimeout(runtimeFor(r.session), frameTimeoutMs, "runtime");
         const { frameTree: tree } = await withTimeout(r.session.send("Page.getFrameTree"), frameTimeoutMs, "frame tree");
         return { t, session: r.session, live, tree };
-      } catch { return { t, session: r.session, failed: true }; }
+      } catch (e) { return { t, session: r.session, failed: true, step: / timed out$/.test(String((e && e.message) || e)) ? "setup-timeout" : "setup-error" }; }
     }));
     for (const x of setups) {
       if (x.inProcess) continue;
       if (x.session && x.t !== page) ownSession.add(x.t);
-      if (x.failed) { failedTargets.add(x.t === page ? page.mainFrame() : x.t); continue; }
+      if (x.failed) { failedTargets.set(x.t === page ? page.mainFrame() : x.t, x.step || "attach-error"); continue; }
       for (const f of flatten(x.tree)) {
         if (!byFrame.has(f.id)) byFrame.set(f.id, { url: f.url, sessions: [] });
         byFrame.get(f.id).sessions.push({ session: x.session, live: x.live });
@@ -489,7 +490,7 @@ function createCdpReader({ frameTimeoutMs = FRAME_TIMEOUT_MS, tabTimeoutMs = tab
         try { result = await withTimeout(evalIn(session, live, id, expression), frameTimeoutMs); stale = false; break; }
         catch (e) {
           if (e instanceof StaleWorldError) stale = true; /* try the next session that hosts it */
-          why = e instanceof StaleWorldError ? "stale" : (/timed out/.test(String(e && e.message)) ? "eval-timeout" : "eval-error");
+          try { why = e instanceof StaleWorldError ? "stale" : (String(e && e.message) === "frame probe timed out" ? "eval-timeout" : "eval-error"); } catch { /* log-only */ }
         }
       }
       frames.push({ url: f.url, result, ...(stale ? { stale: true } : {}), ...(result ? {} : { why }) });
@@ -502,7 +503,7 @@ function createCdpReader({ frameTimeoutMs = FRAME_TIMEOUT_MS, tabTimeoutMs = tab
     const described = [...byFrame.values()].map((f) => f.url);
     const inFailed = (f) => {
       for (let x = f; x; x = x.parentFrame()) {
-        if (failedTargets.has(x)) return true;
+        if (failedTargets.has(x)) return failedTargets.get(x); // truthy: the failed step (log-only tag)
         if (x !== f && ownSession.has(x) && !failedTargets.has(x)) return false; // an out-of-process ancestor that answered
       }
       return false;
@@ -519,20 +520,24 @@ function createCdpReader({ frameTimeoutMs = FRAME_TIMEOUT_MS, tabTimeoutMs = tab
       if (skipped.includes(pf)) continue;
       let url = "";
       try { url = pf.url(); } catch { /* detached */ }
-      if (inFailed(pf)) { frames.push({ url, result: null, why: "no-session" }); continue; }
+      const failedStep = inFailed(pf);
+      if (failedStep) { frames.push({ url, result: null, why: failedStep }); continue; }
       const k = described.indexOf(url);
       if (k >= 0) { described.splice(k, 1); continue; }
       // The first ancestor with a real url: a nested document.write frame's parent is itself listed as about:blank.
       let parentUrl = null;
+      let directParentUrl = null; // log-only: the real parent's url (null for none)
+      try { const d = pf.parentFrame(); directParentUrl = d ? d.url() : null; } catch { /* detached */ }
       try { for (let pp = pf.parentFrame(); pp; pp = pp.parentFrame()) { const u = pp.url(); if (u !== "about:blank" && u !== "") { parentUrl = u; break; } } } catch { /* detached */ }
-      leftover.push({ url, parentUrl });
+      leftover.push({ url, parentUrl, directParentUrl });
     }
-    for (const { url, parentUrl } of leftover) {
+    for (const { url, parentUrl, directParentUrl } of leftover) {
       const pair = url === "" ? SRCDOC_URL : (url === "about:blank" && parentUrl ? noHash(parentUrl) : null);
       const k = pair === null ? -1 : described.findIndex((d) => (url === "" ? d === pair : noHash(d) === pair));
       if (k >= 0) { described.splice(k, 1); continue; }
-      frames.push({ url, result: null, why: "not-described", parentUrl }); // no session described this frame
+      frames.push({ url, result: null, why: "not-described", parentUrl: directParentUrl }); // no session described this frame
     }
+    frames.unpaired = described.slice(); // log-only: what CDP described that no listed frame took
     return frames;
   }
 
@@ -551,7 +556,7 @@ function createCdpReader({ frameTimeoutMs = FRAME_TIMEOUT_MS, tabTimeoutMs = tab
       // A tab that times out (or fails) keeps every frame already read — a
       // filled secret there still locks, a seen one fails the rest closed —
       // plus one unreadable entry for what was not read.
-      try { frames = await withTimeout(readTab(ctx, page, expression, read), tabTimeoutMs, "tab probe"); } catch { frames = [...read, { url, result: null, why: "tab-timeout" }]; }
+      try { frames = await withTimeout(readTab(ctx, page, expression, read), tabTimeoutMs, "tab probe"); } catch (e) { frames = [...read, { url, result: null, why: String((e && e.message) || e) === "tab probe timed out" ? "tab-timeout" : "tab-error" }]; }
       return { key: page, url, frames };
     }));
     return { tabs };
@@ -610,6 +615,7 @@ function createLock({ getContext, accounts = KNOWN_ACCOUNTS, notice = () => {}, 
     const kinds = new Set();
     const failedNow = new Map(); // tab key → its page (origin + path)
     const whyFrames = []; // log-only (ask as-ops/ask-iztgkc): {host, why, parent?} of each unreadable frame on a tab that failed closed
+    const unpaired = []; // log-only: url shapes CDP described on those tabs that no listed frame took
     for (const t of tabs) {
       present.add(t.key);
       let seen = 0;
@@ -635,7 +641,10 @@ function createLock({ getContext, accounts = KNOWN_ACCOUNTS, notice = () => {}, 
       // Round 5 item 1: a frame whose probe world could not be verified locks its tab outright.
       if (stale > 0 || (unreadable > 0 && (seenHere || signInFrame))) {
         closedTabs.push(hostOf(t.url)); failedNow.set(t.key, pageKey(t.url));
-        for (const f of t.frames) if (!f.result || typeof f.result !== "object") whyFrames.push({ host: urlShape(f.url), why: f.stale ? "stale" : (f.why || "unknown"), ...(f.why === "not-described" ? { parent: urlShape(f.parentUrl) } : {}) });
+          try { // log-only: never affects the lock
+          for (const f of t.frames) if (!f.result || typeof f.result !== "object") whyFrames.push({ host: urlShape(f.url), why: f.stale ? "stale" : (f.why || "unknown"), ...(f.why === "not-described" ? { parent: f.parentUrl == null ? "none" : urlShape(f.parentUrl) } : {}) });
+          if (Array.isArray(t.frames.unpaired)) for (const u of t.frames.unpaired) unpaired.push(urlShape(u));
+        } catch { /* log-only */ }
       }
       if (!reason && stale > 0) reason = `${stale} frame(s) of a tab could not be read in a verified isolated world — fail closed`;
       if (!reason && unreadable > 0 && (seenHere || signInFrame)) {
@@ -669,7 +678,7 @@ function createLock({ getContext, accounts = KNOWN_ACCOUNTS, notice = () => {}, 
             const hosts = byFill ? filledTabs : closedTabs;
             current = { reason: byFill ? "filled" : "unreadable", kinds: byFill ? [...kinds].sort() : [], tabs: hosts.length, host: hosts[0] || null, at: Date.now() };
             // An unreadable lock also logs which frames and why (hosts / url shapes only; at most 10).
-            episode({ event: "lock", reason: current.reason, kinds: current.kinds, tabs: current.tabs, host: current.host, ...(byFill ? {} : { frames: whyFrames.slice(0, 10) }) });
+            episode({ event: "lock", reason: current.reason, kinds: current.kinds, tabs: current.tabs, host: current.host, ...(byFill ? {} : { frames: whyFrames.slice(0, 10), unpaired: unpaired.slice(0, 10) }) });
           } else if (current) {
             episode({ event: "unlock", reason: current.reason, kinds: current.kinds, tabs: current.tabs, host: current.host, durationMs: Date.now() - current.at });
             current = null;
