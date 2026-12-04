@@ -85,6 +85,7 @@ const DEFAULT_LOCK_TEXT =
   "Locked: a password or one-time code typed on this page (Trevor may be signing in). Tools resume when the field is empty, or holds only a value this session filled.";
 const FRAME_TIMEOUT_MS = 2500;
 const SRCDOC_URL = "about:srcdoc"; // how CDP describes a srcdoc iframe that Playwright may list as ""
+const noHash = (u) => String(u).split("#")[0]; // CDP gives a document.write frame its parent's url WITHOUT the #fragment
 const SESSION_FILLS_MAX = 50;
 const SESSION_FILLS_TTL_MS = 30 * 60 * 1000;
 const SESSION_FILLS_MIN = 6; // characters (A77 fix 2)
@@ -505,13 +506,14 @@ function createCdpReader({ frameTimeoutMs = FRAME_TIMEOUT_MS, tabTimeoutMs = tab
       if (inFailed(pf)) { frames.push({ url, result: null }); continue; }
       const k = described.indexOf(url);
       if (k >= 0) { described.splice(k, 1); continue; }
+      // The first ancestor with a real url: a nested document.write frame's parent is itself listed as about:blank.
       let parentUrl = null;
-      try { const pp = pf.parentFrame(); parentUrl = pp ? pp.url() : null; } catch { /* detached */ }
+      try { for (let pp = pf.parentFrame(); pp; pp = pp.parentFrame()) { const u = pp.url(); if (u !== "about:blank" && u !== "") { parentUrl = u; break; } } } catch { /* detached */ }
       leftover.push({ url, parentUrl });
     }
     for (const { url, parentUrl } of leftover) {
-      const pair = url === "" ? SRCDOC_URL : (url === "about:blank" && parentUrl ? parentUrl : null);
-      const k = pair === null ? -1 : described.indexOf(pair);
+      const pair = url === "" ? SRCDOC_URL : (url === "about:blank" && parentUrl ? noHash(parentUrl) : null);
+      const k = pair === null ? -1 : described.findIndex((d) => (url === "" ? d === pair : noHash(d) === pair));
       if (k >= 0) { described.splice(k, 1); continue; }
       frames.push({ url, result: null }); // no session described this frame
     }
@@ -558,7 +560,8 @@ function pageKey(u) {
  *   per probe slower than `slowProbeMs` (fix round 3: {event: "slow-probe", ms, tabs, frames, unreadable})
  */
 function createLock({ getContext, accounts = KNOWN_ACCOUNTS, notice = () => {}, frameTimeoutMs = FRAME_TIMEOUT_MS, log = () => {}, readTabs = null,
-  mode = "plainflags", sessionFills = null, tabTimeoutMs = tabBudget(frameTimeoutMs), probeTimeoutMs = tabTimeoutMs + 1000, episode = null, slowProbeMs = 1000 } = {}) {
+  mode = "plainflags", sessionFills = null, tabTimeoutMs = tabBudget(frameTimeoutMs), probeTimeoutMs = tabTimeoutMs + 1000, episode = null, slowProbeMs = 1000,
+  now: clock = () => Date.now() } = {}) {
   const dflt = mode === "default";
   const urlRules = !dflt; // 1c rule 2 and rule 3's sign-in-frame clause: plain-flags only
   const lockText = dflt ? DEFAULT_LOCK_TEXT : LOCK_TEXT;
@@ -566,7 +569,7 @@ function createLock({ getContext, accounts = KNOWN_ACCOUNTS, notice = () => {}, 
   let state = { locked: false, reason: null, since: null, checkedAt: null, filled: 0, seen: 0, unreadable: 0, ...(dflt ? { sessionFilled: 0 } : {}) };
   const tabMemory = new Map(); // tab key → { url: pageKey, seen }
   let current = null; // default mode: the open lock episode { reason, kinds, tabs, host, at }
-  let failClosed = new Set(); // the tab keys (Playwright pages) the last probe failed closed (rule 3 / a stale world)
+  let failClosed = new Map(); // tab key (Playwright page) → when (ms) it FIRST failed closed, kept while every probe since has (rule 3 / a stale world)
 
   async function probe() {
     const started = Date.now();
@@ -628,7 +631,8 @@ function createLock({ getContext, accounts = KNOWN_ACCOUNTS, notice = () => {}, 
     if (filled > 0) reason = dflt ? "a password / one-time-code field on a tab holds a value this session did not fill" : "a password / one-time-code field on a tab holds a value";
     if (!reason && readFailed && [...tabMemory.values()].some((m) => m.seen)) reason = "the tabs could not be read while a password field was seen — fail closed";
     const locked = reason !== null;
-    failClosed = failedNow;
+    const t0 = clock();
+    failClosed = new Map([...failedNow].map((k) => [k, failClosed.has(k) ? failClosed.get(k) : t0]));
     const now = new Date().toISOString();
     if (locked !== state.locked) {
       const tag = dflt ? "" : "PLAIN-FLAGS: ";
@@ -660,9 +664,11 @@ function createLock({ getContext, accounts = KNOWN_ACCOUNTS, notice = () => {}, 
     return state;
   }
 
-  // failedClosed(page): did the last probe fail THIS tab closed (a frame it could not read beside a seen secret
-  // field, or a stale world)? The default policy lets such a tab be closed while no typed secret is on any tab.
-  return { probe, status: () => ({ ...state }), failedClosed: (page) => failClosed.has(page), EXEMPT, LOCK_TEXT: lockText };
+  // failedClosedSince(page): when (ms, the lock's clock) THIS tab first failed closed — a frame it could not read
+  // beside a seen secret field, or a stale world — on every probe since; null when the last probe did not. The
+  // default policy lets such a tab be closed once it has failed closed long enough with no typed secret readable.
+  const failedClosedSince = (page) => (failClosed.has(page) ? failClosed.get(page) : null);
+  return { probe, status: () => ({ ...state }), failedClosedSince, now: clock, EXEMPT, LOCK_TEXT: lockText };
 }
 
 module.exports = {

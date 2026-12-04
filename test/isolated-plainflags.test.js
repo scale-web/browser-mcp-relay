@@ -139,6 +139,7 @@ async function startServer() {
       case "/a77-busy": return send(200, pageHtml(`<input type="password" id="pw">${Array.from({ length: Number(url.searchParams.get("n")) || 3 }, (_, i) => `<iframe src="http://www.fixturebusy${i}.test:${P}/busy-frame"></iframe>`).join("")}`));
       case "/a77-sandbox-srcdoc": return send(200, pageHtml(`<input type="password" id="pw"><iframe sandbox="" srcdoc="<p>preview</p>"></iframe><iframe sandbox="allow-scripts" srcdoc="<p>extension</p>"></iframe><iframe id="sbf" sandbox="allow-scripts" srcdoc='<input type=password id=sbpw>'></iframe>`));
       case "/a77-docwrite": return send(200, pageHtml(`<input type="password" id="pw"><div id="slot"></div><script>const f=document.createElement("iframe");document.getElementById("slot").appendChild(f);f.contentDocument.open();f.contentDocument.write("<p>widget</p><input type=password id=dwpw>");f.contentDocument.close();</script>`));
+      case "/a77-docwrite2": return send(200, pageHtml(`<input type="password" id="pw"><div id="slot"></div><script>history.replaceState(null,"","#frag");const f=document.createElement("iframe");document.getElementById("slot").appendChild(f);const d=f.contentDocument;d.open();d.write("<div id=s2></div>");d.close();const g=d.createElement("iframe");d.getElementById("s2").appendChild(g);g.contentDocument.open();g.contentDocument.write("<input type=password id=dw2pw>");g.contentDocument.close();</script>`));
       case "/a77-xo5": return send(200, pageHtml(`<input type="password" id="pw">${Array.from({ length: 5 }, (_, i) => `<iframe src="http://www.fixturexo${i}.test:${P}/xs-frame"></iframe>`).join("")}`));
       case "/api/modal-login": return send(200, "{}", { "content-type": "application/json", "set-cookie": "FDSESS=abc123; Path=/; HttpOnly" });
       case "/sw.js": return send(200, SW_JS, { "content-type": "text/javascript", "service-worker-allowed": "/" });
@@ -1304,6 +1305,15 @@ test("2026-12-04 (review of e1a26af, M3) on a real Brave: a script-made iframe f
     await target.fill("#dwpw", PASSWORD);
     const typed = await lock.probe();
     assert.deepStrictEqual([typed.locked, typed.filled], [true, 1], JSON.stringify(typed));
+    // review round 2: a #fragment on the parent and a NESTED document.write frame
+    await page.goto(U("www.fixturepublic.test", "/a77-docwrite2"));
+    const inner = await waitFor(async () => { for (const f of page.frames()) { if (f === page.mainFrame()) continue; try { if (await f.$("#dw2pw")) return f; } catch { /* detached */ } } return null; }, 10000);
+    assert.ok(inner && inner.parentFrame() && inner.parentFrame().url() === "about:blank", "nested under an about:blank frame");
+    const e2 = await lock.probe();
+    assert.deepStrictEqual([e2.locked, e2.unreadable], [false, 0], JSON.stringify(e2));
+    await inner.fill("#dw2pw", PASSWORD);
+    const t2 = await lock.probe();
+    assert.deepStrictEqual([t2.locked, t2.filled], [true, 1], JSON.stringify(t2));
   } finally { await closeBrave(h); }
 });
 

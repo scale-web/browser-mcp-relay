@@ -31,9 +31,10 @@ const NO_PRE_PROBE = new Set(["dialog_handle"]);
 // 2026-12-04 (ask as-ops/ask-psduma): a session could not recover from a FAIL-CLOSED lock (a frame it could not read
 // beside a password field) — every tool but relay_status / tabs_list was refused, tabs_close included, and one lock
 // held ~15 h. A fail-closed lock means "could not tell", not "nothing typed" (Trevor may be signing in inside the
-// frame that cannot be read), so recovery waits RECOVERY_AFTER_MS: once a fail-closed-only lock (no typed secret in
-// any frame that WAS read) has held that long, the session may close a tab the lock failed closed (tabs_close of
-// exactly that tab) and, when that tab is the ONLY tab (tabs_close refuses the last one), open one blank tab
+// frame that cannot be read), so recovery waits RECOVERY_AFTER_MS, timed PER TAB (review round 2: not from the
+// start of the lock, which a newer tab or a change of reason inherits): while the lock is fail-closed only (no typed
+// secret in any frame that WAS read), the session may close a tab that has failed closed on every probe for that
+// long (tabs_close of exactly that tab) and, when that tab is the ONLY tab (tabs_close refuses the last one), open one blank tab
 // (tabs_new, its arguments dropped — a tabs_new with a url, or with 8 tabs open, would navigate or prune others).
 // Closing reads nothing; tabs_close answers with the index and URL tabs_list already shows. Both are still probed
 // AFTER the call, so a result is withheld while locked. (review of e1a26af, M1 and M2)
@@ -78,24 +79,26 @@ function deleteScreenshots(name, response) {
  * @param {object} [o.sessionFills]  test seam (default: createSessionFills())
  * @param {(e: object) => void} [o.episode]  one call per lock / unlock (the lock-episode log)
  */
-function createDefaultLockPolicy({ getContext, notice = () => {}, log = () => {}, lock = null, sessionFills = null, frameTimeoutMs, episode = null, now = () => Date.now() } = {}) {
+function createDefaultLockPolicy({ getContext, notice = () => {}, log = () => {}, lock = null, sessionFills = null, frameTimeoutMs, episode = null } = {}) {
   const fills = sessionFills || createSessionFills();
   const theLock = lock || createLock({ getContext, notice, log, mode: "default", sessionFills: fills, episode, ...(frameTimeoutMs ? { frameTimeoutMs } : {}) });
+  const now = typeof theLock.now === "function" ? theLock.now : () => Date.now(); // the lock's own clock
   const text = theLock.LOCK_TEXT;
   const locked = (reason, tail = "") => ({ isError: true, content: [{ type: "text", text: `[mcp-relay] ${text} (${reason})${tail}` }] });
   const probeOrFail = async () => { try { return await theLock.probe(); } catch { return { locked: true, reason: "the lock probe failed — fail closed" }; } };
   // Fail-closed only: some frame could not be read and NO typed secret was readable anywhere (a failed probe or
   // read, which leaves no counts, never qualifies).
   const failClosedOnly = (st) => st.filled === 0 && st.unreadable > 0;
-  const heldLongEnough = (st) => { const t = Date.parse(st.since); return Number.isFinite(t) && now() - t >= RECOVERY_AFTER_MS; };
+  // This tab has failed closed, on every probe, for RECOVERY_AFTER_MS or more.
+  const stuck = (page) => { const t = typeof theLock.failedClosedSince === "function" ? theLock.failedClosedSince(page) : null; return Number.isFinite(t) && now() - t >= RECOVERY_AFTER_MS; };
   // → { args } to let the call run, or null.
   function recovery(name, args) {
-    if ((name !== "tabs_close" && name !== "tabs_new") || typeof theLock.failedClosed !== "function") return null;
+    if (name !== "tabs_close" && name !== "tabs_new") return null;
     let pages = [];
     try { const ctx = getContext(); pages = ctx ? ctx.pages() : []; } catch { return null; }
-    if (name === "tabs_new") return pages.length === 1 && theLock.failedClosed(pages[0]) ? { args: {} } : null;
+    if (name === "tabs_new") return pages.length === 1 && stuck(pages[0]) ? { args: {} } : null;
     const a = args && typeof args === "object" ? args : {};
-    return Number.isInteger(a.index) && a.index >= 0 && a.index < pages.length && theLock.failedClosed(pages[a.index]) ? { args } : null;
+    return Number.isInteger(a.index) && a.index >= 0 && a.index < pages.length && stuck(pages[a.index]) ? { args } : null;
   }
 
   return {
@@ -107,7 +110,7 @@ function createDefaultLockPolicy({ getContext, notice = () => {}, log = () => {}
       let st;
       try { st = await theLock.probe(); } catch (e) { return { refusal: locked(`the lock probe failed: ${e.message} — fail closed`) }; }
       if (st.locked) {
-        if (failClosedOnly(st) && heldLongEnough(st)) {
+        if (failClosedOnly(st)) {
           const ok = recovery(name, args);
           if (ok) return ok;
         }

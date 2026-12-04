@@ -81,7 +81,7 @@ function fakeBrowser() {
   return {
     ctx, page, main, frames, counts, contexts, log, oopif, phantoms, sessions, undescribed, hangEval, cdpUrl,
     onNextEvaluate(f) { beforeEvaluate = f; },
-    addFrame(id, url, opts = {}) { const f = frame(id, url, main); frames.push(f); if (opts.oopif) oopif.set(f, opts); return f; },
+    addFrame(id, url, opts = {}) { const f = frame(id, url, opts.parent || main); frames.push(f); if (opts.oopif) oopif.set(f, opts); return f; },
     /** A cross-process navigation: contexts die, NUMERIC ids restart, the page's own new contexts take the low ids. */
     crossProcessNavigate(newContexts) {
       for (const c of contexts.values()) c.dead = true;
@@ -302,6 +302,20 @@ test("2026-12-04 (fake CDP): a script-made frame Playwright lists as about:blank
   b.cdpUrl.set(w, "https://elsewhere.example/");
   st = await createLock({ getContext: () => b.ctx, accounts: [], readTabs: createCdpReader({ frameTimeoutMs: 300 }) }).probe();
   assert.deepStrictEqual([st.unreadable, st.locked], [1, true], JSON.stringify(st));
+});
+
+test("2026-12-04 (fake CDP, review round 2): document.write frames pair past a #fragment on the parent's url and through a NESTED about:blank parent", async () => {
+  const b = fakeBrowser();
+  const main = b.main;
+  const url0 = main.url();
+  main.url = () => url0 + "#frag";
+  const w1 = b.addFrame("W1", "about:blank");
+  const w2 = b.addFrame("W2", "about:blank", { parent: w1 });
+  b.cdpUrl.set(w1, url0);
+  b.cdpUrl.set(w2, url0);
+  b.counts.set("MAIN", { seen: 1, filled: 0 });
+  const st = await createLock({ getContext: () => b.ctx, accounts: [], readTabs: createCdpReader({ frameTimeoutMs: 300 }) }).probe();
+  assert.deepStrictEqual([st.unreadable, st.locked], [0, false], JSON.stringify(st));
 });
 
 test("1c L4 (fake CDP): a newCDPSession that HANGS is bounded by the frame timeout (not the tab's) — that frame is unreadable, the tab fails closed, and a session that arrives late is detached", async () => {
