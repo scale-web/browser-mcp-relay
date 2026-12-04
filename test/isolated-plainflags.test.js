@@ -138,6 +138,7 @@ async function startServer() {
       case "/a77-scriptset": return send(200, pageHtml(`<input type="password" id="spw2"><script>document.getElementById("spw2").value="Script-Set-Pw-9";</script>`));
       case "/a77-busy": return send(200, pageHtml(`<input type="password" id="pw">${Array.from({ length: Number(url.searchParams.get("n")) || 3 }, (_, i) => `<iframe src="http://www.fixturebusy${i}.test:${P}/busy-frame"></iframe>`).join("")}`));
       case "/a77-sandbox-srcdoc": return send(200, pageHtml(`<input type="password" id="pw"><iframe sandbox="" srcdoc="<p>preview</p>"></iframe><iframe sandbox="allow-scripts" srcdoc="<p>extension</p>"></iframe><iframe id="sbf" sandbox="allow-scripts" srcdoc='<input type=password id=sbpw>'></iframe>`));
+      case "/a77-docwrite": return send(200, pageHtml(`<input type="password" id="pw"><div id="slot"></div><script>const f=document.createElement("iframe");document.getElementById("slot").appendChild(f);f.contentDocument.open();f.contentDocument.write("<p>widget</p><input type=password id=dwpw>");f.contentDocument.close();</script>`));
       case "/a77-xo5": return send(200, pageHtml(`<input type="password" id="pw">${Array.from({ length: 5 }, (_, i) => `<iframe src="http://www.fixturexo${i}.test:${P}/xs-frame"></iframe>`).join("")}`));
       case "/api/modal-login": return send(200, "{}", { "content-type": "application/json", "set-cookie": "FDSESS=abc123; Path=/; HttpOnly" });
       case "/sw.js": return send(200, SW_JS, { "content-type": "text/javascript", "service-worker-allowed": "/" });
@@ -1286,6 +1287,24 @@ test("2026-12-04 (ask as-ops/ask-psduma) on a real Brave: SANDBOXED srcdoc ifram
       assert.deepStrictEqual([typed.locked, typed.filled], [true, 1], `${mode}: ${JSON.stringify(typed)}`);
     } finally { await closeBrave(h); }
   }
+});
+
+test("2026-12-04 (review of e1a26af, M3) on a real Brave: a script-made iframe filled by document.write (Playwright: about:blank, CDP: the parent's url) is read — beside an EMPTY password field nothing locks; a password typed inside it still locks", ISO, async () => {
+  await startServer();
+  const { createLock } = require("../src/plainflags-lock.js");
+  const { h } = await launchPf("pf-dw-", "default");
+  try {
+    const page = h.context.pages()[0] || (await h.context.newPage());
+    const lock = createLock({ getContext: () => h.context, mode: "default", accounts: [] });
+    await page.goto(U("www.fixturepublic.test", "/a77-docwrite"));
+    const target = await waitFor(async () => { for (const f of page.frames()) { if (f === page.mainFrame()) continue; try { if (await f.$("#dwpw")) return f; } catch { /* detached */ } } return null; }, 10000);
+    assert.ok(target && target.url() === "about:blank", `the frame Playwright lists: ${target && target.url()}`);
+    const empty = await lock.probe();
+    assert.deepStrictEqual([empty.locked, empty.unreadable], [false, 0], JSON.stringify(empty));
+    await target.fill("#dwpw", PASSWORD);
+    const typed = await lock.probe();
+    assert.deepStrictEqual([typed.locked, typed.filled], [true, 1], JSON.stringify(typed));
+  } finally { await closeBrave(h); }
 });
 
 test("A77 default-mode lock: the round-5 cross-site navigation (12×) and the round-7 process swaps (about:blank → cross-site; second swap) still lock a typed password", ISO, async () => {

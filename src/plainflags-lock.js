@@ -490,11 +490,13 @@ function createCdpReader({ frameTimeoutMs = FRAME_TIMEOUT_MS, tabTimeoutMs = tab
       }
       return false;
     };
-    // 2026-12-04 (ask as-ops/ask-psduma): Playwright lists a SANDBOXED srcdoc iframe with url "" while CDP's frame
-    // tree describes it as "about:srcdoc" — measured on a real Brave, the frame read fine — so a page with such
-    // frames (Shopify's checkout editor, sign-in widgets) failed closed beside any empty password field. Exact
-    // matches are made first; then each "" frame takes one "about:srcdoc" left over. Counts still have to match:
-    // a "" frame with no described frame left stays unreadable.
+    // 2026-12-04 (ask as-ops/ask-psduma), measured on a real Brave — each frame read fine, the URLs differ:
+    //  - a SANDBOXED srcdoc iframe: Playwright lists "", CDP's tree says "about:srcdoc";
+    //  - a script-made iframe filled by document.write: Playwright lists "about:blank", CDP gives its PARENT's URL.
+    // So such pages (Shopify's checkout editor, sign-in widgets, rich editors) failed closed beside any empty
+    // password field. Exact matches are made first; then each "" frame takes one "about:srcdoc" left over, and each
+    // "about:blank" frame one left-over URL equal to its parent frame's. Counts still have to match: a frame with
+    // no described frame left stays unreadable.
     const leftover = [];
     for (const pf of page.frames()) {
       if (skipped.includes(pf)) continue;
@@ -503,10 +505,13 @@ function createCdpReader({ frameTimeoutMs = FRAME_TIMEOUT_MS, tabTimeoutMs = tab
       if (inFailed(pf)) { frames.push({ url, result: null }); continue; }
       const k = described.indexOf(url);
       if (k >= 0) { described.splice(k, 1); continue; }
-      leftover.push(url);
+      let parentUrl = null;
+      try { const pp = pf.parentFrame(); parentUrl = pp ? pp.url() : null; } catch { /* detached */ }
+      leftover.push({ url, parentUrl });
     }
-    for (const url of leftover) {
-      const k = url === "" ? described.indexOf(SRCDOC_URL) : -1;
+    for (const { url, parentUrl } of leftover) {
+      const pair = url === "" ? SRCDOC_URL : (url === "about:blank" && parentUrl ? parentUrl : null);
+      const k = pair === null ? -1 : described.indexOf(pair);
       if (k >= 0) { described.splice(k, 1); continue; }
       frames.push({ url, result: null }); // no session described this frame
     }

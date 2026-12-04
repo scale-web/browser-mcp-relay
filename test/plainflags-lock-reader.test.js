@@ -277,6 +277,33 @@ test("2026-12-04 (fake CDP): the \"\" ↔ about:srcdoc pairing still needs a des
   assert.deepStrictEqual([st.unreadable, st.locked], [1, true], JSON.stringify(st));
 });
 
+test("2026-12-04 (fake CDP): the pairing is narrow — a \"\" frame never takes a left-over URL other than about:srcdoc, and no other listed URL takes about:srcdoc", async () => {
+  const b = fakeBrowser();
+  const sb = b.addFrame("SB", "");
+  b.cdpUrl.set(sb, "https://other.example/x");   // described, but not as about:srcdoc
+  b.counts.set("MAIN", { seen: 1, filled: 0 });
+  let st = await createLock({ getContext: () => b.ctx, accounts: [], readTabs: createCdpReader({ frameTimeoutMs: 300 }) }).probe();
+  assert.deepStrictEqual([st.unreadable, st.locked], [1, true], `"" vs another url: ${JSON.stringify(st)}`);
+  const c = fakeBrowser();
+  const y = c.addFrame("Y", "https://y.example/");
+  c.cdpUrl.set(y, "about:srcdoc");
+  c.counts.set("MAIN", { seen: 1, filled: 0 });
+  st = await createLock({ getContext: () => c.ctx, accounts: [], readTabs: createCdpReader({ frameTimeoutMs: 300 }) }).probe();
+  assert.deepStrictEqual([st.unreadable, st.locked], [1, true], `a real url vs about:srcdoc: ${JSON.stringify(st)}`);
+});
+
+test("2026-12-04 (fake CDP): a script-made frame Playwright lists as about:blank and CDP describes with its PARENT's url is read; an about:blank frame described with some OTHER url is not", async () => {
+  const b = fakeBrowser();
+  const w = b.addFrame("W", "about:blank");
+  b.cdpUrl.set(w, b.main.url());
+  b.counts.set("MAIN", { seen: 1, filled: 0 });
+  let st = await createLock({ getContext: () => b.ctx, accounts: [], readTabs: createCdpReader({ frameTimeoutMs: 300 }) }).probe();
+  assert.deepStrictEqual([st.unreadable, st.locked], [0, false], JSON.stringify(st));
+  b.cdpUrl.set(w, "https://elsewhere.example/");
+  st = await createLock({ getContext: () => b.ctx, accounts: [], readTabs: createCdpReader({ frameTimeoutMs: 300 }) }).probe();
+  assert.deepStrictEqual([st.unreadable, st.locked], [1, true], JSON.stringify(st));
+});
+
 test("1c L4 (fake CDP): a newCDPSession that HANGS is bounded by the frame timeout (not the tab's) — that frame is unreadable, the tab fails closed, and a session that arrives late is detached", async () => {
   const b = fakeBrowser();
   const slow = b.addFrame("SLOW", "https://pay.example/frame", { oopif: true });
