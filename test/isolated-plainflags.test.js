@@ -137,6 +137,9 @@ async function startServer() {
       case "/a77-mirror": return send(200, pageHtml(`<input type="password" id="mpw"><script>const m=document.getElementById("mpw");m.addEventListener("input",()=>m.setAttribute("value",m.value));</script>`));
       case "/a77-scriptset": return send(200, pageHtml(`<input type="password" id="spw2"><script>document.getElementById("spw2").value="Script-Set-Pw-9";</script>`));
       case "/a77-busy": return send(200, pageHtml(`<input type="password" id="pw">${Array.from({ length: Number(url.searchParams.get("n")) || 3 }, (_, i) => `<iframe src="http://www.fixturebusy${i}.test:${P}/busy-frame"></iframe>`).join("")}`));
+      case "/a77-sandbox-srcdoc": return send(200, pageHtml(`<input type="password" id="pw"><iframe sandbox="" srcdoc="<p>preview</p>"></iframe><iframe sandbox="allow-scripts" srcdoc="<p>extension</p>"></iframe><iframe id="sbf" sandbox="allow-scripts" srcdoc='<input type=password id=sbpw>'></iframe>`));
+      case "/a77-docwrite": return send(200, pageHtml(`<input type="password" id="pw"><div id="slot"></div><script>const f=document.createElement("iframe");document.getElementById("slot").appendChild(f);f.contentDocument.open();f.contentDocument.write("<p>widget</p><input type=password id=dwpw>");f.contentDocument.close();</script>`));
+      case "/a77-docwrite2": return send(200, pageHtml(`<input type="password" id="pw"><div id="slot"></div><script>history.replaceState(null,"","#frag");const f=document.createElement("iframe");document.getElementById("slot").appendChild(f);const d=f.contentDocument;d.open();d.write("<div id=s2></div>");d.close();const g=d.createElement("iframe");d.getElementById("s2").appendChild(g);g.contentDocument.open();g.contentDocument.write("<input type=password id=dw2pw>");g.contentDocument.close();</script>`));
       case "/a77-xo5": return send(200, pageHtml(`<input type="password" id="pw">${Array.from({ length: 5 }, (_, i) => `<iframe src="http://www.fixturexo${i}.test:${P}/xs-frame"></iframe>`).join("")}`));
       case "/api/modal-login": return send(200, "{}", { "content-type": "application/json", "set-cookie": "FDSESS=abc123; Path=/; HttpOnly" });
       case "/sw.js": return send(200, SW_JS, { "content-type": "text/javascript", "service-worker-allowed": "/" });
@@ -1262,6 +1265,55 @@ test("A77 default-mode lock on a real Brave: the in-page hash matches a session 
     await page.fill("#spw", PASSWORD); // Playwright pierces open shadow roots
     const sh = await lock.probe();
     assert.deepStrictEqual([sh.locked, sh.seen], [true, 1], JSON.stringify(sh));
+  } finally { await closeBrave(h); }
+});
+
+test("2026-12-04 (ask as-ops/ask-psduma) on a real Brave: SANDBOXED srcdoc iframes (Playwright lists them as \"\", CDP as about:srcdoc) are read, not unreadable — beside an EMPTY password field nothing locks, in both modes; a password typed INSIDE a sandboxed srcdoc frame still locks", ISO, async () => {
+  await startServer();
+  const { createLock } = require("../src/plainflags-lock.js");
+  for (const mode of ["default", "plainflags"]) {
+    const { h } = await launchPf(`pf-sbx-${mode}-`, mode);
+    try {
+      const page = h.context.pages()[0] || (await h.context.newPage());
+      const lock = createLock({ getContext: () => h.context, mode, accounts: [] });
+      await page.goto(U("www.fixturepublic.test", "/a77-sandbox-srcdoc"));
+      await waitFor(async () => (page.frames().filter((f) => f.url() === "").length >= 2 ? true : null), 10000);
+      const empty = await lock.probe();
+      assert.deepStrictEqual([empty.locked, empty.unreadable], [false, 0], `${mode}: ${JSON.stringify(empty)}`);
+      const sb = page.frames().find((f) => f !== page.mainFrame() && f.url() === "" && f.parentFrame() === page.mainFrame() && f.name() === "") ;
+      const target = await waitFor(async () => { for (const f of page.frames()) { try { if (await f.$("#sbpw")) return f; } catch { /* detached */ } } return null; }, 10000);
+      assert.ok(sb && target, "the sandboxed frames are there");
+      await target.fill("#sbpw", PASSWORD);
+      const typed = await lock.probe();
+      assert.deepStrictEqual([typed.locked, typed.filled], [true, 1], `${mode}: ${JSON.stringify(typed)}`);
+    } finally { await closeBrave(h); }
+  }
+});
+
+test("2026-12-04 (review of e1a26af, M3) on a real Brave: a script-made iframe filled by document.write (Playwright: about:blank, CDP: the parent's url) is read — beside an EMPTY password field nothing locks; a password typed inside it still locks", ISO, async () => {
+  await startServer();
+  const { createLock } = require("../src/plainflags-lock.js");
+  const { h } = await launchPf("pf-dw-", "default");
+  try {
+    const page = h.context.pages()[0] || (await h.context.newPage());
+    const lock = createLock({ getContext: () => h.context, mode: "default", accounts: [] });
+    await page.goto(U("www.fixturepublic.test", "/a77-docwrite"));
+    const target = await waitFor(async () => { for (const f of page.frames()) { if (f === page.mainFrame()) continue; try { if (await f.$("#dwpw")) return f; } catch { /* detached */ } } return null; }, 10000);
+    assert.ok(target && target.url() === "about:blank", `the frame Playwright lists: ${target && target.url()}`);
+    const empty = await lock.probe();
+    assert.deepStrictEqual([empty.locked, empty.unreadable], [false, 0], JSON.stringify(empty));
+    await target.fill("#dwpw", PASSWORD);
+    const typed = await lock.probe();
+    assert.deepStrictEqual([typed.locked, typed.filled], [true, 1], JSON.stringify(typed));
+    // review round 2: a #fragment on the parent and a NESTED document.write frame
+    await page.goto(U("www.fixturepublic.test", "/a77-docwrite2"));
+    const inner = await waitFor(async () => { for (const f of page.frames()) { if (f === page.mainFrame()) continue; try { if (await f.$("#dw2pw")) return f; } catch { /* detached */ } } return null; }, 10000);
+    assert.ok(inner && inner.parentFrame() && inner.parentFrame().url() === "about:blank", "nested under an about:blank frame");
+    const e2 = await lock.probe();
+    assert.deepStrictEqual([e2.locked, e2.unreadable], [false, 0], JSON.stringify(e2));
+    await inner.fill("#dw2pw", PASSWORD);
+    const t2 = await lock.probe();
+    assert.deepStrictEqual([t2.locked, t2.filled], [true, 1], JSON.stringify(t2));
   } finally { await closeBrave(h); }
 });
 

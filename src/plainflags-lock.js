@@ -84,6 +84,8 @@ const LOCK_TEXT =
 const DEFAULT_LOCK_TEXT =
   "Locked: a password or one-time code typed on this page (Trevor may be signing in). Tools resume when the field is empty, or holds only a value this session filled.";
 const FRAME_TIMEOUT_MS = 2500;
+const SRCDOC_URL = "about:srcdoc"; // how CDP describes a srcdoc iframe that Playwright may list as ""
+const noHash = (u) => String(u).split("#")[0]; // CDP gives a document.write frame its parent's url WITHOUT the #fragment
 const SESSION_FILLS_MAX = 50;
 const SESSION_FILLS_TTL_MS = 30 * 60 * 1000;
 const SESSION_FILLS_MIN = 6; // characters (A77 fix 2)
@@ -489,12 +491,29 @@ function createCdpReader({ frameTimeoutMs = FRAME_TIMEOUT_MS, tabTimeoutMs = tab
       }
       return false;
     };
+    // 2026-12-04 (ask as-ops/ask-psduma), measured on a real Brave — each frame read fine, the URLs differ:
+    //  - a SANDBOXED srcdoc iframe: Playwright lists "", CDP's tree says "about:srcdoc";
+    //  - a script-made iframe filled by document.write: Playwright lists "about:blank", CDP gives its PARENT's URL.
+    // So such pages (Shopify's checkout editor, sign-in widgets, rich editors) failed closed beside any empty
+    // password field. Exact matches are made first; then each "" frame takes one "about:srcdoc" left over, and each
+    // "about:blank" frame one left-over URL equal to its parent frame's. Counts still have to match: a frame with
+    // no described frame left stays unreadable.
+    const leftover = [];
     for (const pf of page.frames()) {
       if (skipped.includes(pf)) continue;
       let url = "";
       try { url = pf.url(); } catch { /* detached */ }
       if (inFailed(pf)) { frames.push({ url, result: null }); continue; }
       const k = described.indexOf(url);
+      if (k >= 0) { described.splice(k, 1); continue; }
+      // The first ancestor with a real url: a nested document.write frame's parent is itself listed as about:blank.
+      let parentUrl = null;
+      try { for (let pp = pf.parentFrame(); pp; pp = pp.parentFrame()) { const u = pp.url(); if (u !== "about:blank" && u !== "") { parentUrl = u; break; } } } catch { /* detached */ }
+      leftover.push({ url, parentUrl });
+    }
+    for (const { url, parentUrl } of leftover) {
+      const pair = url === "" ? SRCDOC_URL : (url === "about:blank" && parentUrl ? noHash(parentUrl) : null);
+      const k = pair === null ? -1 : described.findIndex((d) => (url === "" ? d === pair : noHash(d) === pair));
       if (k >= 0) { described.splice(k, 1); continue; }
       frames.push({ url, result: null }); // no session described this frame
     }
@@ -541,7 +560,8 @@ function pageKey(u) {
  *   per probe slower than `slowProbeMs` (fix round 3: {event: "slow-probe", ms, tabs, frames, unreadable})
  */
 function createLock({ getContext, accounts = KNOWN_ACCOUNTS, notice = () => {}, frameTimeoutMs = FRAME_TIMEOUT_MS, log = () => {}, readTabs = null,
-  mode = "plainflags", sessionFills = null, tabTimeoutMs = tabBudget(frameTimeoutMs), probeTimeoutMs = tabTimeoutMs + 1000, episode = null, slowProbeMs = 1000 } = {}) {
+  mode = "plainflags", sessionFills = null, tabTimeoutMs = tabBudget(frameTimeoutMs), probeTimeoutMs = tabTimeoutMs + 1000, episode = null, slowProbeMs = 1000,
+  now: clock = () => Date.now() } = {}) {
   const dflt = mode === "default";
   const urlRules = !dflt; // 1c rule 2 and rule 3's sign-in-frame clause: plain-flags only
   const lockText = dflt ? DEFAULT_LOCK_TEXT : LOCK_TEXT;
@@ -549,6 +569,7 @@ function createLock({ getContext, accounts = KNOWN_ACCOUNTS, notice = () => {}, 
   let state = { locked: false, reason: null, since: null, checkedAt: null, filled: 0, seen: 0, unreadable: 0, ...(dflt ? { sessionFilled: 0 } : {}) };
   const tabMemory = new Map(); // tab key → { url: pageKey, seen }
   let current = null; // default mode: the open lock episode { reason, kinds, tabs, host, at }
+  let failClosed = new Map(); // tab key (Playwright page) → { at: when (ms) it FIRST failed closed on this page, page: pageKey }, kept while every probe since has (rule 3 / a stale world)
 
   async function probe() {
     const started = Date.now();
@@ -571,6 +592,7 @@ function createLock({ getContext, accounts = KNOWN_ACCOUNTS, notice = () => {}, 
     const filledTabs = []; // hosts of the tabs holding a filled secret (episode log)
     const closedTabs = []; // hosts of the tabs that failed closed (episode log)
     const kinds = new Set();
+    const failedNow = new Map(); // tab key → its page (origin + path)
     for (const t of tabs) {
       present.add(t.key);
       let seen = 0;
@@ -594,7 +616,7 @@ function createLock({ getContext, accounts = KNOWN_ACCOUNTS, notice = () => {}, 
       const seenHere = seen > 0 || (samePage && mem.seen);
       if (!reason && urlRules && matchSignInPage(t.url, accounts)) reason = `a tab is on a known account's sign-in page (${hostOf(t.url)})`;
       // Round 5 item 1: a frame whose probe world could not be verified locks its tab outright.
-      if (stale > 0 || (unreadable > 0 && (seenHere || signInFrame))) closedTabs.push(hostOf(t.url));
+      if (stale > 0 || (unreadable > 0 && (seenHere || signInFrame))) { closedTabs.push(hostOf(t.url)); failedNow.set(t.key, pageKey(t.url)); }
       if (!reason && stale > 0) reason = `${stale} frame(s) of a tab could not be read in a verified isolated world — fail closed`;
       if (!reason && unreadable > 0 && (seenHere || signInFrame)) {
         reason = `${unreadable} frame(s) of a tab could not be read while ${signInFrame ? `a sign-in frame (${signInFrame}) is open there` : "a password field was seen there"} — fail closed`;
@@ -609,6 +631,9 @@ function createLock({ getContext, accounts = KNOWN_ACCOUNTS, notice = () => {}, 
     if (filled > 0) reason = dflt ? "a password / one-time-code field on a tab holds a value this session did not fill" : "a password / one-time-code field on a tab holds a value";
     if (!reason && readFailed && [...tabMemory.values()].some((m) => m.seen)) reason = "the tabs could not be read while a password field was seen — fail closed";
     const locked = reason !== null;
+    const t0 = clock();
+    // The clock restarts when the tab is on another page (low round: a navigation in a stuck tab inherited its time).
+    failClosed = new Map([...failedNow].map(([k, pg]) => { const was = failClosed.get(k); return [k, was && was.page === pg ? was : { at: t0, page: pg }]; }));
     const now = new Date().toISOString();
     if (locked !== state.locked) {
       const tag = dflt ? "" : "PLAIN-FLAGS: ";
@@ -640,7 +665,11 @@ function createLock({ getContext, accounts = KNOWN_ACCOUNTS, notice = () => {}, 
     return state;
   }
 
-  return { probe, status: () => ({ ...state }), EXEMPT, LOCK_TEXT: lockText };
+  // failedClosedSince(page): when (ms, the lock's clock) THIS tab first failed closed — a frame it could not read
+  // beside a seen secret field, or a stale world — on every probe since; null when the last probe did not. The
+  // default policy lets such a tab be closed once it has failed closed long enough with no typed secret readable.
+  const failedClosedSince = (page) => (failClosed.has(page) ? failClosed.get(page).at : null);
+  return { probe, status: () => ({ ...state }), failedClosedSince, now: clock, EXEMPT, LOCK_TEXT: lockText };
 }
 
 module.exports = {

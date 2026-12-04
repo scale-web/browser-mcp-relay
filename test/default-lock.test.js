@@ -13,7 +13,7 @@ const os = require("node:os");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const { createLock, createSessionFills, secretProbe, DEFAULT_LOCK_TEXT, LOCK_TEXT } = require("../src/plainflags-lock.js");
-const { createDefaultLockPolicy, screenshotFiles } = require("../src/default-lock.js");
+const { createDefaultLockPolicy, screenshotFiles, RECOVERY_HINT, RECOVERY_AFTER_MS } = require("../src/default-lock.js");
 const { RelayServer } = require("../src/relay-server.js");
 const requestBodyFilter = require("../src/request-body-filter.js");
 const sync = require("../src/own-tools/_upstream-sync.js");
@@ -594,4 +594,128 @@ test("A77 round 5 (generated): every casing of bypass (2^6) and compass (2^7) ×
   }
   assert.strictEqual(n, (64 + 128) * 10 * 4);
   assert.deepStrictEqual(bad.slice(0, 20), [], `${bad.length} mismatches`);
+});
+
+// ── 2026-12-04 (ask as-ops/ask-psduma): recovering from a FAIL-CLOSED lock ─────
+
+function recoveryRig({ onlyA = false } = {}) {
+  const A = { name: "A", url: () => "https://seller.example/login" };
+  const B = { name: "B", url: () => "https://b.example/" };
+  const pages = onlyA ? [A] : [B, A];
+  let aFrames = [];
+  let bFrames = null;
+  let readFails = false;
+  const set = (f) => { aFrames = f; };
+  const readTabs = async () => {
+    if (readFails) throw new Error("read failed");
+    return { tabs: pages.map((p) => ({ key: p, url: p.url(), frames: p === A ? aFrames : (bFrames || [{ url: p.url(), result: { seen: 0, filled: 0 } }]) })) };
+  };
+  const getContext = () => ({ pages: () => pages });
+  let clock = 1_800_000_000_000;
+  const lock = createLock({ getContext, accounts: [], mode: "default", readTabs, now: () => clock }); // ONE clock: lock and policy
+  const policy = createDefaultLockPolicy({ getContext, lock });
+  const setB = (f) => { bFrames = f; };
+  return { A, B, pages, set, setB, lock, policy, later: (ms) => { clock += ms; }, failReads: () => { readFails = true; } };
+}
+const FAIL_CLOSED = (r) => [{ url: r.A.url(), result: { seen: 1, filled: 0 } }, { url: "", result: null }];
+
+test("2026-12-04 recovery: a FAIL-CLOSED lock (an unreadable frame beside an EMPTY password field) — before 10 minutes nothing gets through (Trevor may be signing in inside the unreadable frame); after, the session may close exactly that tab — no other tab, nothing else; the refusal says how", async () => {
+  const r = recoveryRig();
+  r.set(FAIL_CLOSED(r));
+  assert.strictEqual((await r.lock.probe()).locked, true);
+  const early = await r.policy.beforeCall("tabs_close", { index: 1 });
+  assert.ok(early.refusal && early.refusal.content[0].text.endsWith(RECOVERY_HINT), "under 10 minutes: refused, with the hint");
+  r.later(RECOVERY_AFTER_MS - 1);
+  assert.ok((await r.policy.beforeCall("tabs_close", { index: 1 })).refusal, "1 ms short: still refused");
+  r.later(1);
+  assert.deepStrictEqual(await r.policy.beforeCall("tabs_close", { index: 1 }), { args: { index: 1 } }, "the tab the lock failed closed");
+  const other = await r.policy.beforeCall("tabs_close", { index: 0 });
+  assert.ok(other.refusal && other.refusal.content[0].text.endsWith(RECOVERY_HINT), "another tab: refused, with the hint");
+  for (const bad of [{ index: 2 }, { index: -1 }, { index: "1" }, {}]) assert.ok((await r.policy.beforeCall("tabs_close", bad)).refusal, JSON.stringify(bad));
+  assert.ok((await r.policy.beforeCall("tabs_new", {})).refusal, "tabs_new while another tab exists: refused (it could prune that tab)");
+  for (const n of ["navigation_go-to", "a11y_take-aria-snapshot", "content_take-screenshot", "tabs_select", "interaction_click"]) {
+    const x = await r.policy.beforeCall(n, {});
+    assert.ok(x.refusal && x.refusal.content[0].text.startsWith(`[mcp-relay] ${DEFAULT_LOCK_TEXT} (`) && x.refusal.content[0].text.endsWith(RECOVERY_HINT), n);
+  }
+  // the after-call probe still decides: while still locked, even tabs_close's own result is withheld (with the hint)
+  const held = await r.policy.afterCall("tabs_close", { content: [{ type: "text", text: "{\"closed\":1}" }] });
+  assert.ok(held.isError && held.content[0].text.includes("withheld") && held.content[0].text.endsWith(RECOVERY_HINT));
+  // the tab closes: the SAME lock unlocks, results flow again
+  r.pages.splice(1, 1);
+  assert.strictEqual((await r.lock.probe()).locked, false, "the lock drops with its tab");
+  const res = { content: [{ type: "text", text: "{\"closed\":1}" }] };
+  assert.strictEqual(await r.policy.afterCall("tabs_close", res), res);
+});
+
+test("2026-12-04 recovery: the failed tab is the ONLY tab — after 10 minutes one blank tabs_new is let through with its arguments DROPPED (no url, no forceNew / allowPinnedPage)", async () => {
+  const r = recoveryRig({ onlyA: true });
+  r.set(FAIL_CLOSED(r));
+  await r.lock.probe();
+  assert.ok((await r.policy.beforeCall("tabs_new", {})).refusal, "before 10 minutes");
+  r.later(RECOVERY_AFTER_MS);
+  assert.deepStrictEqual(await r.policy.beforeCall("tabs_new", { url: "https://x.example/", forceNew: true, allowPinnedPage: true }), { args: {} });
+  assert.ok((await r.policy.beforeCall("navigation_go-to", { url: "about:blank" })).refusal);
+});
+
+test("2026-12-04 recovery: NO way out while a TYPED secret is readable anywhere, when the probe or the read failed (nothing counted), or while not locked at all", async () => {
+  const r = recoveryRig();
+  r.set([{ url: r.A.url(), result: { seen: 1, filled: 1 } }, { url: "", result: null }]);
+  assert.strictEqual((await r.lock.probe()).locked, true);
+  r.later(RECOVERY_AFTER_MS * 10);
+  const typed = await r.policy.beforeCall("tabs_close", { index: 1 });
+  assert.ok(typed.refusal && !typed.refusal.content[0].text.includes(RECOVERY_HINT), "typed: refused, no hint");
+  // a READ failure after a seen field: locked with filled 0 AND unreadable 0 — no recovery
+  const q = recoveryRig();
+  q.set(FAIL_CLOSED(q));
+  await q.lock.probe();
+  q.failReads();
+  const st = await q.lock.probe();
+  assert.deepStrictEqual([st.locked, st.filled, st.unreadable], [true, 0, 0], JSON.stringify(st));
+  q.later(RECOVERY_AFTER_MS * 10);
+  const rf = await q.policy.beforeCall("tabs_close", { index: 1 });
+  assert.ok(rf.refusal && !rf.refusal.content[0].text.includes(RECOVERY_HINT), "read failed: no recovery, and no recovery hint");
+  const broken = createDefaultLockPolicy({ getContext: () => ({ pages: () => r.pages }), lock: { probe: async () => { throw new Error("boom"); }, failedClosedSince: () => 0, now: () => RECOVERY_AFTER_MS * 10, LOCK_TEXT: DEFAULT_LOCK_TEXT } });
+  assert.ok((await broken.beforeCall("tabs_close", { index: 1 })).refusal, "probe failed: fail closed, no recovery");
+});
+
+test("2026-12-04 recovery (review round 2): the 10 minutes are counted PER TAB — a tab that failed closed just now cannot be closed because ANOTHER tab has been stuck for 10 minutes, nor because the lock was held earlier for a TYPED secret", async () => {
+  const r = recoveryRig();
+  r.set(FAIL_CLOSED(r));
+  await r.lock.probe();
+  r.later(RECOVERY_AFTER_MS);
+  r.setB([{ url: r.B.url(), result: { seen: 1, filled: 0 } }, { url: "", result: null }]); // Trevor starts signing in on B
+  assert.strictEqual((await r.lock.probe()).locked, true);
+  assert.ok((await r.policy.beforeCall("tabs_close", { index: 0 })).refusal, "B failed closed 0 s ago: refused");
+  assert.deepStrictEqual(await r.policy.beforeCall("tabs_close", { index: 1 }), { args: { index: 1 } }, "A: stuck 10 min");
+  // reason change: A held a TYPED secret for 10 minutes (a filled lock), then fails closed — its clock starts now
+  const q = recoveryRig();
+  q.set([{ url: q.A.url(), result: { seen: 1, filled: 1 } }]);
+  await q.lock.probe();
+  q.later(RECOVERY_AFTER_MS * 2);
+  q.set(FAIL_CLOSED(q));
+  await q.lock.probe();
+  assert.ok((await q.policy.beforeCall("tabs_close", { index: 1 })).refusal, "fail-closed 0 s, though locked 20 min");
+  q.later(RECOVERY_AFTER_MS);
+  await q.lock.probe();
+  assert.deepStrictEqual(await q.policy.beforeCall("tabs_close", { index: 1 }), { args: { index: 1 } });
+  // ... and a tab that stops failing closed (a probe reads it all) starts over
+  q.set([{ url: q.A.url(), result: { seen: 1, filled: 0 } }]);
+  await q.lock.probe();
+  q.set(FAIL_CLOSED(q));
+  await q.lock.probe();
+  assert.ok((await q.policy.beforeCall("tabs_close", { index: 1 })).refusal, "readable once: the clock restarts");
+  // ... and so does a tab that moves to ANOTHER page while still failing closed (review LOW)
+  const w = recoveryRig();
+  w.set(FAIL_CLOSED(w));
+  await w.lock.probe();
+  w.later(RECOVERY_AFTER_MS);
+  w.A.url = () => "https://other-signin.example/login";
+  w.set(FAIL_CLOSED(w));
+  await w.lock.probe();
+  assert.ok((await w.policy.beforeCall("tabs_close", { index: 1 })).refusal, "a new page in the same tab: the clock restarts");
+  w.A.url = () => "https://other-signin.example/login?step=2#x";
+  w.set(FAIL_CLOSED(w));
+  w.later(RECOVERY_AFTER_MS);
+  await w.lock.probe();
+  assert.deepStrictEqual(await w.policy.beforeCall("tabs_close", { index: 1 }), { args: { index: 1 } }, "a ?query / #hash change is the same page");
 });

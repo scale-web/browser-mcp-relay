@@ -66,7 +66,8 @@ function fakeBrowser() {
   }
   const phantoms = []; // frames CDP describes that Playwright has not listed yet (an attach race)
   const undescribed = new Set(); // Playwright frames no CDP frame tree describes (1c L2)
-  const mainTree = () => ({ frame: { id: "MAIN", url: main.url() }, childFrames: [...frames.filter((f) => f !== main && !oopif.has(f) && !undescribed.has(f)).map((f) => ({ frame: { id: f._id, url: f.url() } })), ...phantoms.map((p) => ({ frame: p }))] });
+  const cdpUrl = new Map(); // Playwright frame → the url CDP's tree gives it, when it differs (a sandboxed srcdoc: "" vs "about:srcdoc")
+  const mainTree = () => ({ frame: { id: "MAIN", url: main.url() }, childFrames: [...frames.filter((f) => f !== main && !oopif.has(f) && !undescribed.has(f)).map((f) => ({ frame: { id: f._id, url: cdpUrl.has(f) ? cdpUrl.get(f) : f.url() } })), ...phantoms.map((p) => ({ frame: p }))] });
   const ctx = {
     pages: () => [page],
     async newCDPSession(target) {
@@ -78,9 +79,9 @@ function fakeBrowser() {
     },
   };
   return {
-    ctx, page, main, frames, counts, contexts, log, oopif, phantoms, sessions, undescribed, hangEval,
+    ctx, page, main, frames, counts, contexts, log, oopif, phantoms, sessions, undescribed, hangEval, cdpUrl,
     onNextEvaluate(f) { beforeEvaluate = f; },
-    addFrame(id, url, opts = {}) { const f = frame(id, url, main); frames.push(f); if (opts.oopif) oopif.set(f, opts); return f; },
+    addFrame(id, url, opts = {}) { const f = frame(id, url, opts.parent || main); frames.push(f); if (opts.oopif) oopif.set(f, opts); return f; },
     /** A cross-process navigation: contexts die, NUMERIC ids restart, the page's own new contexts take the low ids. */
     crossProcessNavigate(newContexts) {
       for (const c of contexts.values()) c.dead = true;
@@ -246,6 +247,75 @@ test("1c L2 (fake CDP): a frame Playwright lists that NO CDP session describes i
   b.undescribed.delete(ghost);
   const ok = await createLock({ getContext: () => b.ctx, accounts: [], readTabs: createCdpReader({ frameTimeoutMs: 300 }) }).probe();
   assert.deepStrictEqual([ok.unreadable, ok.locked], [0, false], "described again: readable, nothing filled");
+});
+
+test("2026-12-04 (fake CDP): a SANDBOXED srcdoc frame Playwright lists as \"\" and CDP describes as about:srcdoc is READ, not unreadable — beside an empty password field nothing locks (the Shopify checkout-editor / TikTok sign-in false lock)", async () => {
+  const b = fakeBrowser();
+  const sb1 = b.addFrame("SB1", "");
+  const sb2 = b.addFrame("SB2", "");
+  b.addFrame("SRC", "about:srcdoc");
+  b.cdpUrl.set(sb1, "about:srcdoc");
+  b.cdpUrl.set(sb2, "about:srcdoc");
+  b.counts.set("MAIN", { seen: 1, filled: 0 });
+  const st = await createLock({ getContext: () => b.ctx, accounts: [], readTabs: createCdpReader({ frameTimeoutMs: 300 }) }).probe();
+  assert.deepStrictEqual([st.unreadable, st.locked], [0, false], JSON.stringify(st));
+  // ... and a typed password inside one of them is read there and still locks
+  b.counts.set("SB2", { seen: 1, filled: 1 });
+  const typed = await createLock({ getContext: () => b.ctx, accounts: [], readTabs: createCdpReader({ frameTimeoutMs: 300 }) }).probe();
+  assert.deepStrictEqual([typed.filled, typed.locked], [1, true], JSON.stringify(typed));
+});
+
+test("2026-12-04 (fake CDP): the \"\" ↔ about:srcdoc pairing still needs a described frame for each — two \"\" frames, one described: one stays unreadable and its tab fails closed", async () => {
+  const b = fakeBrowser();
+  b.addFrame("SRC", "about:srcdoc");
+  const sb1 = b.addFrame("SB1", "");
+  const ghost = b.addFrame("GHOST", "");
+  b.cdpUrl.set(sb1, "about:srcdoc");
+  b.undescribed.add(ghost);
+  b.counts.set("MAIN", { seen: 1, filled: 0 });
+  const st = await createLock({ getContext: () => b.ctx, accounts: [], readTabs: createCdpReader({ frameTimeoutMs: 300 }) }).probe();
+  assert.deepStrictEqual([st.unreadable, st.locked], [1, true], JSON.stringify(st));
+});
+
+test("2026-12-04 (fake CDP): the pairing is narrow — a \"\" frame never takes a left-over URL other than about:srcdoc, and no other listed URL takes about:srcdoc", async () => {
+  const b = fakeBrowser();
+  const sb = b.addFrame("SB", "");
+  b.cdpUrl.set(sb, "https://other.example/x");   // described, but not as about:srcdoc
+  b.counts.set("MAIN", { seen: 1, filled: 0 });
+  let st = await createLock({ getContext: () => b.ctx, accounts: [], readTabs: createCdpReader({ frameTimeoutMs: 300 }) }).probe();
+  assert.deepStrictEqual([st.unreadable, st.locked], [1, true], `"" vs another url: ${JSON.stringify(st)}`);
+  const c = fakeBrowser();
+  const y = c.addFrame("Y", "https://y.example/");
+  c.cdpUrl.set(y, "about:srcdoc");
+  c.counts.set("MAIN", { seen: 1, filled: 0 });
+  st = await createLock({ getContext: () => c.ctx, accounts: [], readTabs: createCdpReader({ frameTimeoutMs: 300 }) }).probe();
+  assert.deepStrictEqual([st.unreadable, st.locked], [1, true], `a real url vs about:srcdoc: ${JSON.stringify(st)}`);
+});
+
+test("2026-12-04 (fake CDP): a script-made frame Playwright lists as about:blank and CDP describes with its PARENT's url is read; an about:blank frame described with some OTHER url is not", async () => {
+  const b = fakeBrowser();
+  const w = b.addFrame("W", "about:blank");
+  b.cdpUrl.set(w, b.main.url());
+  b.counts.set("MAIN", { seen: 1, filled: 0 });
+  let st = await createLock({ getContext: () => b.ctx, accounts: [], readTabs: createCdpReader({ frameTimeoutMs: 300 }) }).probe();
+  assert.deepStrictEqual([st.unreadable, st.locked], [0, false], JSON.stringify(st));
+  b.cdpUrl.set(w, "https://elsewhere.example/");
+  st = await createLock({ getContext: () => b.ctx, accounts: [], readTabs: createCdpReader({ frameTimeoutMs: 300 }) }).probe();
+  assert.deepStrictEqual([st.unreadable, st.locked], [1, true], JSON.stringify(st));
+});
+
+test("2026-12-04 (fake CDP, review round 2): document.write frames pair past a #fragment on the parent's url and through a NESTED about:blank parent", async () => {
+  const b = fakeBrowser();
+  const main = b.main;
+  const url0 = main.url();
+  main.url = () => url0 + "#frag";
+  const w1 = b.addFrame("W1", "about:blank");
+  const w2 = b.addFrame("W2", "about:blank", { parent: w1 });
+  b.cdpUrl.set(w1, url0);
+  b.cdpUrl.set(w2, url0);
+  b.counts.set("MAIN", { seen: 1, filled: 0 });
+  const st = await createLock({ getContext: () => b.ctx, accounts: [], readTabs: createCdpReader({ frameTimeoutMs: 300 }) }).probe();
+  assert.deepStrictEqual([st.unreadable, st.locked], [0, false], JSON.stringify(st));
 });
 
 test("1c L4 (fake CDP): a newCDPSession that HANGS is bounded by the frame timeout (not the tab's) — that frame is unreadable, the tab fails closed, and a session that arrives late is detached", async () => {

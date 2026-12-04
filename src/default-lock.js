@@ -28,6 +28,18 @@ const { createLock, createSessionFills, EXEMPT } = require("./plainflags-lock.js
 
 // Run without the BEFORE-call probe (its result is still probed and withheld): dialog_handle (fix round 2).
 const NO_PRE_PROBE = new Set(["dialog_handle"]);
+// 2026-12-04 (ask as-ops/ask-psduma): a session could not recover from a FAIL-CLOSED lock (a frame it could not read
+// beside a password field) — every tool but relay_status / tabs_list was refused, tabs_close included, and one lock
+// held ~15 h. A fail-closed lock means "could not tell", not "nothing typed" (Trevor may be signing in inside the
+// frame that cannot be read), so recovery waits RECOVERY_AFTER_MS, timed PER TAB (review round 2: not from the
+// start of the lock, which a newer tab or a change of reason inherits): while the lock is fail-closed only (no typed
+// secret in any frame that WAS read), the session may close a tab that has failed closed on every probe for that
+// long (tabs_close of exactly that tab) and, when that tab is the ONLY tab (tabs_close refuses the last one), open one blank tab
+// (tabs_new, its arguments dropped — a tabs_new with a url, or with 8 tabs open, would navigate or prune others).
+// Closing reads nothing; tabs_close answers with the index and URL tabs_list already shows. Both are still probed
+// AFTER the call, so a result is withheld while locked. (review of e1a26af, M1 and M2)
+const RECOVERY_AFTER_MS = 10 * 60 * 1000;
+const RECOVERY_HINT = " — part of a tab could not be read beside a password field (fail closed); none of what could be read holds a typed password or code. A real sign-in clears this by itself. If it has held 10 minutes: find the tab with tabs_list and close it with tabs_close (allowed then, for that tab only; if it is the only tab, first open a blank one with tabs_new), or ask Trevor.";
 // Upstream tools that write a screenshot file and name it in their result.
 const SHOT_TOOLS = new Set(["content_take-screenshot", "navigation_go-to", "navigation_go-back-or-forward", "navigation_reload"]);
 const SHOT_KEYS = new Set(["filePath", "screenshotFilePath"]);
@@ -70,9 +82,24 @@ function deleteScreenshots(name, response) {
 function createDefaultLockPolicy({ getContext, notice = () => {}, log = () => {}, lock = null, sessionFills = null, frameTimeoutMs, episode = null } = {}) {
   const fills = sessionFills || createSessionFills();
   const theLock = lock || createLock({ getContext, notice, log, mode: "default", sessionFills: fills, episode, ...(frameTimeoutMs ? { frameTimeoutMs } : {}) });
+  const now = typeof theLock.now === "function" ? theLock.now : () => Date.now(); // the lock's own clock
   const text = theLock.LOCK_TEXT;
   const locked = (reason, tail = "") => ({ isError: true, content: [{ type: "text", text: `[mcp-relay] ${text} (${reason})${tail}` }] });
   const probeOrFail = async () => { try { return await theLock.probe(); } catch { return { locked: true, reason: "the lock probe failed — fail closed" }; } };
+  // Fail-closed only: some frame could not be read and NO typed secret was readable anywhere (a failed probe or
+  // read, which leaves no counts, never qualifies).
+  const failClosedOnly = (st) => st.filled === 0 && st.unreadable > 0;
+  // This tab has failed closed, on every probe, for RECOVERY_AFTER_MS or more.
+  const stuck = (page) => { const t = typeof theLock.failedClosedSince === "function" ? theLock.failedClosedSince(page) : null; return Number.isFinite(t) && now() - t >= RECOVERY_AFTER_MS; };
+  // → { args } to let the call run, or null.
+  function recovery(name, args) {
+    if (name !== "tabs_close" && name !== "tabs_new") return null;
+    let pages = [];
+    try { const ctx = getContext(); pages = ctx ? ctx.pages() : []; } catch { return null; }
+    if (name === "tabs_new") return pages.length === 1 && stuck(pages[0]) ? { args: {} } : null;
+    const a = args && typeof args === "object" ? args : {};
+    return Number.isInteger(a.index) && a.index >= 0 && a.index < pages.length && stuck(pages[a.index]) ? { args } : null;
+  }
 
   return {
     lock: theLock,
@@ -82,7 +109,13 @@ function createDefaultLockPolicy({ getContext, notice = () => {}, log = () => {}
       if (EXEMPT.includes(name) || NO_PRE_PROBE.has(name)) return { args };
       let st;
       try { st = await theLock.probe(); } catch (e) { return { refusal: locked(`the lock probe failed: ${e.message} — fail closed`) }; }
-      if (st.locked) return { refusal: locked(st.reason) };
+      if (st.locked) {
+        if (failClosedOnly(st)) {
+          const ok = recovery(name, args);
+          if (ok) return ok;
+        }
+        return { refusal: locked(st.reason, failClosedOnly(st) ? RECOVERY_HINT : "") };
+      }
       // The exception: what this call will put into the page (its own args), recorded just before it runs.
       const a = args && typeof args === "object" ? args : {};
       if (name === "interaction_fill") fills.record(a.value);
@@ -95,7 +128,7 @@ function createDefaultLockPolicy({ getContext, notice = () => {}, log = () => {}
       const st = await probeOrFail();
       if (!st.locked) return response;
       deleteScreenshots(name, response);
-      return locked(st.reason, " — the result of this call was withheld: the lock came on while it ran.");
+      return locked(st.reason, " — the result of this call was withheld: the lock came on while it ran." + (failClosedOnly(st) ? RECOVERY_HINT : ""));
     },
 
     async filterThrown(name, err) {
@@ -109,4 +142,4 @@ function createDefaultLockPolicy({ getContext, notice = () => {}, log = () => {}
   };
 }
 
-module.exports = { createDefaultLockPolicy, screenshotFiles, SHOT_TOOLS, NO_PRE_PROBE };
+module.exports = { createDefaultLockPolicy, screenshotFiles, SHOT_TOOLS, NO_PRE_PROBE, RECOVERY_HINT, RECOVERY_AFTER_MS };
