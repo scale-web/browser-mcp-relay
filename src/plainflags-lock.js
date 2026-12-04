@@ -309,6 +309,9 @@ function withTimeout(p, ms, what = "frame probe") {
 
 /** 2026-12-04 (ask as-ops/ask-iztgkc, log-only): a frame's url reduced to what the episode log may hold — the host of an
  *  http(s) url, else only its scheme shape ("about:blank", "about:srcdoc", "chrome-error:", "data:", '""'); never a path. */
+/** An error's message for a log-only tag; never throws. */
+function msgOf(e) { try { return String((e && e.message) || e); } catch { return ""; } }
+
 const SHAPE_SCHEMES = new Set(["about", "blob", "chrome", "chrome-error", "chrome-extension", "data", "file", "javascript", "view-source"]);
 function urlShape(u) {
   const s = String(u == null ? "" : u).split("#")[0];
@@ -469,7 +472,7 @@ function createCdpReader({ frameTimeoutMs = FRAME_TIMEOUT_MS, tabTimeoutMs = tab
         const live = await withTimeout(runtimeFor(r.session), frameTimeoutMs, "runtime");
         const { frameTree: tree } = await withTimeout(r.session.send("Page.getFrameTree"), frameTimeoutMs, "frame tree");
         return { t, session: r.session, live, tree };
-      } catch (e) { return { t, session: r.session, failed: true, step: / timed out$/.test(String((e && e.message) || e)) ? "setup-timeout" : "setup-error" }; }
+      } catch (e) { return { t, session: r.session, failed: true, step: / timed out$/.test(msgOf(e)) ? "setup-timeout" : "setup-error" }; }
     }));
     for (const x of setups) {
       if (x.inProcess) continue;
@@ -537,7 +540,7 @@ function createCdpReader({ frameTimeoutMs = FRAME_TIMEOUT_MS, tabTimeoutMs = tab
       if (k >= 0) { described.splice(k, 1); continue; }
       frames.push({ url, result: null, why: "not-described", parentUrl: directParentUrl }); // no session described this frame
     }
-    frames.unpaired = described.slice(); // log-only: what CDP described that no listed frame took
+    frames.unpaired = described.filter((u) => hostOf(u) !== CHALLENGE_HOST); // log-only: what CDP described that no listed frame took (challenge frames are skipped on purpose)
     return frames;
   }
 
@@ -556,7 +559,7 @@ function createCdpReader({ frameTimeoutMs = FRAME_TIMEOUT_MS, tabTimeoutMs = tab
       // A tab that times out (or fails) keeps every frame already read — a
       // filled secret there still locks, a seen one fails the rest closed —
       // plus one unreadable entry for what was not read.
-      try { frames = await withTimeout(readTab(ctx, page, expression, read), tabTimeoutMs, "tab probe"); } catch (e) { frames = [...read, { url, result: null, why: String((e && e.message) || e) === "tab probe timed out" ? "tab-timeout" : "tab-error" }]; }
+      try { frames = await withTimeout(readTab(ctx, page, expression, read), tabTimeoutMs, "tab probe"); } catch (e) { frames = [...read, { url, result: null, why: msgOf(e) === "tab probe timed out" ? "tab-timeout" : "tab-error" }]; }
       return { key: page, url, frames };
     }));
     return { tabs };

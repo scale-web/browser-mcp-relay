@@ -38,6 +38,7 @@ function fakeBrowser() {
   }
   const announce = (s, c) => deliver(s, "Runtime.executionContextCreated", { context: { id: c.id, name: c.name, uniqueId: c.uniqueId, auxData: { frameId: c.frameId, type: c.world } } });
   const hangEval = new Set(); // frame ids whose evaluate never answers (A77 fix 1)
+  const failIsolated = new Set(); // frame ids whose Page.createIsolatedWorld rejects (2026-12-04)
   let beforeEvaluate = null; // test hook: runs just before a Runtime.evaluate is executed
   function session(owner, getTree) {
     const s = new EventEmitter();
@@ -47,8 +48,10 @@ function fakeBrowser() {
     s.send = async (method, params = {}) => {
       if (s.detached) throw new Error("Target page, context or browser has been closed");
       log.push(method + (params.uniqueContextId ? `(${params.uniqueContextId})` : params.contextId ? `[${params.contextId}]` : ""));
+      if (method === "Runtime.enable" && owner.runtimeError) throw new Error(owner.runtimeError);
       if (method === "Runtime.enable") { s.runtimeEnabled = true; for (const c of contexts.values()) if (!c.dead) announce(s, c); return {}; } // Chrome replays existing contexts
       if (method === "Page.getFrameTree") { if (owner.hangTree) return new Promise(() => {}); return { frameTree: getTree() }; }
+      if (method === "Page.createIsolatedWorld" && failIsolated.has(params.frameId)) throw new Error("Could not create isolated world");
       if (method === "Page.createIsolatedWorld") return { executionContextId: makeContext(params.frameId, params.worldName, "isolated").id };
       if (method === "Runtime.evaluate") {
         if (beforeEvaluate) { const f = beforeEvaluate; beforeEvaluate = null; f(); }
@@ -75,11 +78,12 @@ function fakeBrowser() {
       const o = oopif.get(target);
       if (!o) throw new Error("This frame does not have a separate CDP session, it is a part of the parent frame's session");
       if (o.newSessionError) throw new Error(o.newSessionError);
+      if (o.newSessionHang) return new Promise(() => {});
       return session(o, () => ({ frame: { id: target._id, url: target.url() } }));
     },
   };
   return {
-    ctx, page, main, frames, counts, contexts, log, oopif, phantoms, sessions, undescribed, hangEval, cdpUrl,
+    ctx, page, main, frames, counts, contexts, log, oopif, phantoms, sessions, undescribed, hangEval, cdpUrl, failIsolated,
     onNextEvaluate(f) { beforeEvaluate = f; },
     addFrame(id, url, opts = {}) { const f = frame(id, url, opts.parent || main); frames.push(f); if (opts.oopif) oopif.set(f, opts); return f; },
     /** A cross-process navigation: contexts die, NUMERIC ids restart, the page's own new contexts take the low ids. */
@@ -338,6 +342,21 @@ test("2026-12-04 review (fake CDP): the failed step is named — a frame tree th
   const why = Object.fromEntries(tabs[0].frames.filter((f) => !f.result).map((f) => [f.url, f.why]));
   assert.strictEqual(why["https://tree.example/"], "setup-timeout", JSON.stringify(tabs[0].frames));
   assert.deepStrictEqual(tabs[0].frames.unpaired, ["https://phantom.example/x"]);
+});
+
+test("2026-12-04 review round 1 (fake CDP): the other steps are named too — Runtime.enable rejects: setup-error; a session that never attaches: attach-timeout; createIsolatedWorld rejects: eval-error; a frame under an about:blank frame logs that REAL parent", async () => {
+  const b = fakeBrowser();
+  b.addFrame("RT", "https://rt.example/", { oopif: true, runtimeError: "Runtime.enable failed" });
+  b.addFrame("AT", "https://at.example/", { oopif: true, newSessionHang: true });
+  b.addFrame("IW", "https://iw.example/");
+  b.failIsolated.add("IW");
+  const blank = b.addFrame("BL", "about:blank");
+  b.cdpUrl.set(blank, b.main.url());
+  const nested = b.addFrame("NE", "https://nested.example/", { parent: blank });
+  b.undescribed.add(nested);
+  const { tabs } = await createCdpReader({ frameTimeoutMs: 200 })(b.ctx, {});
+  const why = Object.fromEntries(tabs[0].frames.filter((f) => !f.result).map((f) => [f.url, f.why + (f.parentUrl !== undefined ? " <- " + f.parentUrl : "")]));
+  assert.deepStrictEqual(why, { "https://rt.example/": "setup-error", "https://at.example/": "attach-timeout", "https://iw.example/": "eval-error", "https://nested.example/": "not-described <- about:blank" }, JSON.stringify(tabs[0].frames));
 });
 
 test("2026-12-04 review: a tab whose read THROWS (not a timeout) is tab-error; one over its budget is tab-timeout", async () => {
