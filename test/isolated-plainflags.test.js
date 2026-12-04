@@ -140,6 +140,10 @@ async function startServer() {
       case "/a77-sandbox-srcdoc": return send(200, pageHtml(`<input type="password" id="pw"><iframe sandbox="" srcdoc="<p>preview</p>"></iframe><iframe sandbox="allow-scripts" srcdoc="<p>extension</p>"></iframe><iframe id="sbf" sandbox="allow-scripts" srcdoc='<input type=password id=sbpw>'></iframe>`));
       case "/a77-docwrite": return send(200, pageHtml(`<input type="password" id="pw"><div id="slot"></div><script>const f=document.createElement("iframe");document.getElementById("slot").appendChild(f);f.contentDocument.open();f.contentDocument.write("<p>widget</p><input type=password id=dwpw>");f.contentDocument.close();</script>`));
       case "/a77-docwrite2": return send(200, pageHtml(`<input type="password" id="pw"><div id="slot"></div><script>history.replaceState(null,"","#frag");const f=document.createElement("iframe");document.getElementById("slot").appendChild(f);const d=f.contentDocument;d.open();d.write("<div id=s2></div>");d.close();const g=d.createElement("iframe");d.getElementById("s2").appendChild(g);g.contentDocument.open();g.contentDocument.write("<input type=password id=dw2pw>");g.contentDocument.close();</script>`));
+      case "/a77-xfo-deny": return send(200, "<p>no framing</p>", { "x-frame-options": "DENY" });
+      case "/a77-xfo-csp": return send(200, "<p>no framing</p>", { "content-security-policy": "frame-ancestors 'none'" });
+      case "/a77-xfo-mid": return send(200, pageHtml(`<iframe src="http://www.fixtureblocked.test:${P}/a77-xfo-deny"></iframe><iframe src="http://www.fixtureblocked2.test:${P}/a77-xfo-csp"></iframe>`));
+      case "/a77-xfo": return send(200, pageHtml(`<input type="password" id="pw"><iframe src="http://www.fixturemid.test:${P}/a77-xfo-mid"></iframe>`));
       case "/a77-xo5": return send(200, pageHtml(`<input type="password" id="pw">${Array.from({ length: 5 }, (_, i) => `<iframe src="http://www.fixturexo${i}.test:${P}/xs-frame"></iframe>`).join("")}`));
       case "/api/modal-login": return send(200, "{}", { "content-type": "application/json", "set-cookie": "FDSESS=abc123; Path=/; HttpOnly" });
       case "/sw.js": return send(200, SW_JS, { "content-type": "text/javascript", "service-worker-allowed": "/" });
@@ -1315,6 +1319,25 @@ test("2026-12-04 (review of e1a26af, M3) on a real Brave: a script-made iframe f
     const t2 = await lock.probe();
     assert.deepStrictEqual([t2.locked, t2.filled], [true, 1], JSON.stringify(t2));
   } finally { await closeBrave(h); }
+});
+
+test("2026-12-04 (ask as-ops/ask-nisdfh) on a real Brave: frames whose pages refuse framing (X-Frame-Options DENY, CSP frame-ancestors 'none'), nested in a cross-site frame — beside an EMPTY password field nothing locks, in both modes; a typed password still locks", ISO, async () => {
+  await startServer();
+  const { createLock } = require("../src/plainflags-lock.js");
+  for (const mode of ["default", "plainflags"]) {
+    const { h } = await launchPf(`pf-xfo-${mode}-`, mode);
+    try {
+      const page = h.context.pages()[0] || (await h.context.newPage());
+      const lock = createLock({ getContext: () => h.context, mode, accounts: [] });
+      await page.goto(U("www.fixturepublic.test", "/a77-xfo"));
+      await waitFor(async () => (page.frames().filter((f) => f.url() === "").length >= 2 ? true : null), 10000);
+      const empty = await lock.probe();
+      assert.deepStrictEqual([empty.locked, empty.unreadable], [false, 0], `${mode}: ${JSON.stringify(empty)}`);
+      await page.fill("#pw", PASSWORD);
+      const typed = await lock.probe();
+      assert.deepStrictEqual([typed.locked, typed.filled], [true, 1], `${mode}: ${JSON.stringify(typed)}`);
+    } finally { await closeBrave(h); }
+  }
 });
 
 test("A77 default-mode lock: the round-5 cross-site navigation (12×) and the round-7 process swaps (about:blank → cross-site; second swap) still lock a typed password", ISO, async () => {

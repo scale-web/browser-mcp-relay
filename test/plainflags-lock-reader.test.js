@@ -370,6 +370,48 @@ test("2026-12-04 review: a tab whose read THROWS (not a timeout) is tab-error; o
   assert.strictEqual(tabs[0].frames.at(-1).why, "tab-timeout", JSON.stringify(tabs[0].frames));
 });
 
+test("2026-12-04 (fake CDP, ask as-ops/ask-nisdfh): a frame whose page refused framing — Playwright \"\", CDP chrome-error://chromewebdata/ — is read, one for one; a real-url frame never takes an error page", async () => {
+  const b = fakeBrowser();
+  const mid = b.addFrame("MID", "https://store.example/preview");
+  const x1 = b.addFrame("X1", "", { parent: mid });
+  const x2 = b.addFrame("X2", "", { parent: mid });
+  b.cdpUrl.set(x1, "chrome-error://chromewebdata/");
+  b.cdpUrl.set(x2, "chrome-error://chromewebdata/");
+  b.counts.set("MAIN", { seen: 6, filled: 0 });
+  let st = await createLock({ getContext: () => b.ctx, accounts: [], readTabs: createCdpReader({ frameTimeoutMs: 300 }) }).probe();
+  assert.deepStrictEqual([st.unreadable, st.locked], [0, false], JSON.stringify(st));
+  b.counts.set("MAIN", { seen: 6, filled: 1 });
+  st = await createLock({ getContext: () => b.ctx, accounts: [], readTabs: createCdpReader({ frameTimeoutMs: 300 }) }).probe();
+  assert.deepStrictEqual([st.filled, st.locked], [1, true], "a typed password still locks");
+  b.counts.set("MAIN", { seen: 6, filled: 0 });
+  const ghost = b.addFrame("X3", "", { parent: mid });
+  b.undescribed.add(ghost);
+  st = await createLock({ getContext: () => b.ctx, accounts: [], readTabs: createCdpReader({ frameTimeoutMs: 300 }) }).probe();
+  assert.deepStrictEqual([st.unreadable, st.locked], [1, true], "three \"\" frames, two error pages: one stays unreadable");
+  const c = fakeBrowser();
+  const y = c.addFrame("Y", "https://y.example/");
+  c.cdpUrl.set(y, "chrome-error://chromewebdata/");
+  c.counts.set("MAIN", { seen: 1, filled: 0 });
+  st = await createLock({ getContext: () => c.ctx, accounts: [], readTabs: createCdpReader({ frameTimeoutMs: 300 }) }).probe();
+  assert.deepStrictEqual([st.unreadable, st.locked], [1, true], "a real url never pairs with an error page");
+  // review LOW: an about:blank frame never takes an error page, and a "" frame never takes a left-over about:blank
+  const d = fakeBrowser();
+  const parent = d.addFrame("PA", "https://pa.example/");
+  const blank = d.addFrame("BL", "about:blank", { parent });
+  d.undescribed.add(blank);
+  d.phantoms.push({ id: "PH1", url: "chrome-error://chromewebdata/" });
+  d.counts.set("MAIN", { seen: 1, filled: 0 });
+  st = await createLock({ getContext: () => d.ctx, accounts: [], readTabs: createCdpReader({ frameTimeoutMs: 300 }) }).probe();
+  assert.deepStrictEqual([st.unreadable, st.locked], [1, true], "about:blank does not take an error page");
+  const e = fakeBrowser();
+  const empty = e.addFrame("EM", "");
+  e.undescribed.add(empty);
+  e.phantoms.push({ id: "PH2", url: "about:blank" });
+  e.counts.set("MAIN", { seen: 1, filled: 0 });
+  st = await createLock({ getContext: () => e.ctx, accounts: [], readTabs: createCdpReader({ frameTimeoutMs: 300 }) }).probe();
+  assert.deepStrictEqual([st.unreadable, st.locked], [1, true], "\"\" does not take an about:blank");
+});
+
 test("1c L4 (fake CDP): a newCDPSession that HANGS is bounded by the frame timeout (not the tab's) — that frame is unreadable, the tab fails closed, and a session that arrives late is detached", async () => {
   const b = fakeBrowser();
   const slow = b.addFrame("SLOW", "https://pay.example/frame", { oopif: true });
