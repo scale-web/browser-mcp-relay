@@ -38,6 +38,7 @@ function fakeBrowser() {
   }
   const announce = (s, c) => deliver(s, "Runtime.executionContextCreated", { context: { id: c.id, name: c.name, uniqueId: c.uniqueId, auxData: { frameId: c.frameId, type: c.world } } });
   const hangEval = new Set(); // frame ids whose evaluate never answers (A77 fix 1)
+  const failIsolated = new Set(); // frame ids whose Page.createIsolatedWorld rejects (2026-12-04)
   let beforeEvaluate = null; // test hook: runs just before a Runtime.evaluate is executed
   function session(owner, getTree) {
     const s = new EventEmitter();
@@ -47,8 +48,10 @@ function fakeBrowser() {
     s.send = async (method, params = {}) => {
       if (s.detached) throw new Error("Target page, context or browser has been closed");
       log.push(method + (params.uniqueContextId ? `(${params.uniqueContextId})` : params.contextId ? `[${params.contextId}]` : ""));
+      if (method === "Runtime.enable" && owner.runtimeError) throw new Error(owner.runtimeError);
       if (method === "Runtime.enable") { s.runtimeEnabled = true; for (const c of contexts.values()) if (!c.dead) announce(s, c); return {}; } // Chrome replays existing contexts
       if (method === "Page.getFrameTree") { if (owner.hangTree) return new Promise(() => {}); return { frameTree: getTree() }; }
+      if (method === "Page.createIsolatedWorld" && failIsolated.has(params.frameId)) throw new Error("Could not create isolated world");
       if (method === "Page.createIsolatedWorld") return { executionContextId: makeContext(params.frameId, params.worldName, "isolated").id };
       if (method === "Runtime.evaluate") {
         if (beforeEvaluate) { const f = beforeEvaluate; beforeEvaluate = null; f(); }
@@ -75,11 +78,12 @@ function fakeBrowser() {
       const o = oopif.get(target);
       if (!o) throw new Error("This frame does not have a separate CDP session, it is a part of the parent frame's session");
       if (o.newSessionError) throw new Error(o.newSessionError);
+      if (o.newSessionHang) return new Promise(() => {});
       return session(o, () => ({ frame: { id: target._id, url: target.url() } }));
     },
   };
   return {
-    ctx, page, main, frames, counts, contexts, log, oopif, phantoms, sessions, undescribed, hangEval, cdpUrl,
+    ctx, page, main, frames, counts, contexts, log, oopif, phantoms, sessions, undescribed, hangEval, cdpUrl, failIsolated,
     onNextEvaluate(f) { beforeEvaluate = f; },
     addFrame(id, url, opts = {}) { const f = frame(id, url, opts.parent || main); frames.push(f); if (opts.oopif) oopif.set(f, opts); return f; },
     /** A cross-process navigation: contexts die, NUMERIC ids restart, the page's own new contexts take the low ids. */
@@ -316,6 +320,54 @@ test("2026-12-04 (fake CDP, review round 2): document.write frames pair past a #
   b.counts.set("MAIN", { seen: 1, filled: 0 });
   const st = await createLock({ getContext: () => b.ctx, accounts: [], readTabs: createCdpReader({ frameTimeoutMs: 300 }) }).probe();
   assert.deepStrictEqual([st.unreadable, st.locked], [0, false], JSON.stringify(st));
+});
+
+test("2026-12-04 (fake CDP, ask as-ops/ask-iztgkc): each unreadable frame says why — not described (with its parent), its out-of-process session failed, its evaluate timed out", async () => {
+  const b = fakeBrowser();
+  const ghost = b.addFrame("GHOST", "https://ghost.example/g");
+  b.undescribed.add(ghost);
+  b.addFrame("OOP", "https://oop.example/", { oopif: true, newSessionError: "boom" });
+  b.addFrame("HANG", "https://hang.example/");
+  b.hangEval.add("HANG");
+  const { tabs } = await createCdpReader({ frameTimeoutMs: 200 })(b.ctx, {});
+  const why = Object.fromEntries(tabs[0].frames.filter((f) => !f.result).map((f) => [f.url, f.why + (f.parentUrl ? " <- " + f.parentUrl : "")]));
+  assert.deepStrictEqual(why, { "https://ghost.example/g": "not-described <- https://b.example/login", "https://oop.example/": "attach-error", "https://hang.example/": "eval-timeout" }, JSON.stringify(tabs[0].frames));
+});
+
+test("2026-12-04 review (fake CDP): the failed step is named — a frame tree that hangs is setup-timeout (its session opened), and a phantom CDP frame no listed frame took is in the tab's unpaired list", async () => {
+  const b = fakeBrowser();
+  b.addFrame("TREE", "https://tree.example/", { oopif: true, hangTree: true });
+  b.phantoms.push({ id: "PH", url: "https://phantom.example/x" });
+  const { tabs } = await createCdpReader({ frameTimeoutMs: 200 })(b.ctx, {});
+  const why = Object.fromEntries(tabs[0].frames.filter((f) => !f.result).map((f) => [f.url, f.why]));
+  assert.strictEqual(why["https://tree.example/"], "setup-timeout", JSON.stringify(tabs[0].frames));
+  assert.deepStrictEqual(tabs[0].frames.unpaired, ["https://phantom.example/x"]);
+});
+
+test("2026-12-04 review round 1 (fake CDP): the other steps are named too — Runtime.enable rejects: setup-error; a session that never attaches: attach-timeout; createIsolatedWorld rejects: eval-error; a frame under an about:blank frame logs that REAL parent", async () => {
+  const b = fakeBrowser();
+  b.addFrame("RT", "https://rt.example/", { oopif: true, runtimeError: "Runtime.enable failed" });
+  b.addFrame("AT", "https://at.example/", { oopif: true, newSessionHang: true });
+  b.addFrame("IW", "https://iw.example/");
+  b.failIsolated.add("IW");
+  const blank = b.addFrame("BL", "about:blank");
+  b.cdpUrl.set(blank, b.main.url());
+  const nested = b.addFrame("NE", "https://nested.example/", { parent: blank });
+  b.undescribed.add(nested);
+  const { tabs } = await createCdpReader({ frameTimeoutMs: 200 })(b.ctx, {});
+  const why = Object.fromEntries(tabs[0].frames.filter((f) => !f.result).map((f) => [f.url, f.why + (f.parentUrl !== undefined ? " <- " + f.parentUrl : "")]));
+  assert.deepStrictEqual(why, { "https://rt.example/": "setup-error", "https://at.example/": "attach-timeout", "https://iw.example/": "eval-error", "https://nested.example/": "not-described <- about:blank" }, JSON.stringify(tabs[0].frames));
+});
+
+test("2026-12-04 review: a tab whose read THROWS (not a timeout) is tab-error; one over its budget is tab-timeout", async () => {
+  const thrower = { pages: () => [{ url: () => "https://t.example/", isClosed: () => false, frames: () => { throw new Error("boom"); }, mainFrame: () => null }], newCDPSession: async () => { throw new Error("x"); } };
+  let { tabs } = await createCdpReader({ frameTimeoutMs: 100 })(thrower, {});
+  assert.strictEqual(tabs[0].frames.at(-1).why, "tab-error", JSON.stringify(tabs[0].frames));
+  const hung = { on() {}, send: () => new Promise(() => {}), detach: async () => {} };
+  const pg = { url: () => "https://t.example/", isClosed: () => false, frames: () => [], mainFrame: () => null };
+  const slow = { pages: () => [pg], newCDPSession: () => new Promise((r) => setTimeout(() => r(hung), 90)) }; // 90 ms + a 100 ms hung step > the 150 ms tab budget
+  ({ tabs } = await createCdpReader({ frameTimeoutMs: 100, tabTimeoutMs: 150 })(slow, {}));
+  assert.strictEqual(tabs[0].frames.at(-1).why, "tab-timeout", JSON.stringify(tabs[0].frames));
 });
 
 test("1c L4 (fake CDP): a newCDPSession that HANGS is bounded by the frame timeout (not the tab's) — that frame is unreadable, the tab fails closed, and a session that arrives late is detached", async () => {
