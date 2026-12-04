@@ -318,6 +318,18 @@ test("2026-12-04 (fake CDP, review round 2): document.write frames pair past a #
   assert.deepStrictEqual([st.unreadable, st.locked], [0, false], JSON.stringify(st));
 });
 
+test("2026-12-04 (fake CDP, ask as-ops/ask-iztgkc): each unreadable frame says why — not described (with its parent), its out-of-process session failed, its evaluate timed out", async () => {
+  const b = fakeBrowser();
+  const ghost = b.addFrame("GHOST", "https://ghost.example/g");
+  b.undescribed.add(ghost);
+  b.addFrame("OOP", "https://oop.example/", { oopif: true, newSessionError: "boom" });
+  b.addFrame("HANG", "https://hang.example/");
+  b.hangEval.add("HANG");
+  const { tabs } = await createCdpReader({ frameTimeoutMs: 200 })(b.ctx, {});
+  const why = Object.fromEntries(tabs[0].frames.filter((f) => !f.result).map((f) => [f.url, f.why + (f.parentUrl ? " <- " + f.parentUrl : "")]));
+  assert.deepStrictEqual(why, { "https://ghost.example/g": "not-described <- https://b.example/login", "https://oop.example/": "no-session", "https://hang.example/": "eval-timeout" }, JSON.stringify(tabs[0].frames));
+});
+
 test("1c L4 (fake CDP): a newCDPSession that HANGS is bounded by the frame timeout (not the tab's) — that frame is unreadable, the tab fails closed, and a session that arrives late is detached", async () => {
   const b = fakeBrowser();
   const slow = b.addFrame("SLOW", "https://pay.example/frame", { oopif: true });

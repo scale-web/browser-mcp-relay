@@ -307,6 +307,18 @@ function withTimeout(p, ms, what = "frame probe") {
   return Promise.race([p, new Promise((_, rej) => { t = setTimeout(() => rej(new Error(`${what} timed out`)), ms); })]).finally(() => clearTimeout(t));
 }
 
+/** 2026-12-04 (ask as-ops/ask-iztgkc, log-only): a frame's url reduced to what the episode log may hold — the host of an
+ *  http(s) url, else only its scheme shape ("about:blank", "about:srcdoc", "chrome-error:", "data:", '""'); never a path. */
+function urlShape(u) {
+  const s = String(u == null ? "" : u);
+  if (s === "") return '""';
+  if (s === "about:blank" || s === "about:srcdoc") return s;
+  const h = hostOf(s);
+  if (h && /^https?:/i.test(s)) return h;
+  const m = /^([a-z][a-z0-9+.-]*):/i.exec(s);
+  return m ? `${m[1].toLowerCase()}:` : "?";
+}
+
 function hostOf(u) {
   try { return new URL(String(u)).hostname.toLowerCase().replace(/\.+$/, ""); } catch { return null; }
 }
@@ -472,11 +484,15 @@ function createCdpReader({ frameTimeoutMs = FRAME_TIMEOUT_MS, tabTimeoutMs = tab
       if (hostOf(f.url) === CHALLENGE_HOST) { frames.push({ url: f.url, result: { seen: 0, filled: 0 }, skipped: true }); continue; }
       let result = null;
       let stale = false;
+      let why = "eval-error";
       for (const { session, live } of f.sessions) {
         try { result = await withTimeout(evalIn(session, live, id, expression), frameTimeoutMs); stale = false; break; }
-        catch (e) { if (e instanceof StaleWorldError) stale = true; /* try the next session that hosts it */ }
+        catch (e) {
+          if (e instanceof StaleWorldError) stale = true; /* try the next session that hosts it */
+          why = e instanceof StaleWorldError ? "stale" : (/timed out/.test(String(e && e.message)) ? "eval-timeout" : "eval-error");
+        }
       }
-      frames.push({ url: f.url, result, ...(stale ? { stale: true } : {}) });
+      frames.push({ url: f.url, result, ...(stale ? { stale: true } : {}), ...(result ? {} : { why }) });
     }
     // Round 5 item 3: unreadable frames by FRAME, not by comparing counts.
     // Playwright does not expose a frame's CDP id, so each Playwright frame is
@@ -503,7 +519,7 @@ function createCdpReader({ frameTimeoutMs = FRAME_TIMEOUT_MS, tabTimeoutMs = tab
       if (skipped.includes(pf)) continue;
       let url = "";
       try { url = pf.url(); } catch { /* detached */ }
-      if (inFailed(pf)) { frames.push({ url, result: null }); continue; }
+      if (inFailed(pf)) { frames.push({ url, result: null, why: "no-session" }); continue; }
       const k = described.indexOf(url);
       if (k >= 0) { described.splice(k, 1); continue; }
       // The first ancestor with a real url: a nested document.write frame's parent is itself listed as about:blank.
@@ -515,7 +531,7 @@ function createCdpReader({ frameTimeoutMs = FRAME_TIMEOUT_MS, tabTimeoutMs = tab
       const pair = url === "" ? SRCDOC_URL : (url === "about:blank" && parentUrl ? noHash(parentUrl) : null);
       const k = pair === null ? -1 : described.findIndex((d) => (url === "" ? d === pair : noHash(d) === pair));
       if (k >= 0) { described.splice(k, 1); continue; }
-      frames.push({ url, result: null }); // no session described this frame
+      frames.push({ url, result: null, why: "not-described", parentUrl }); // no session described this frame
     }
     return frames;
   }
@@ -535,7 +551,7 @@ function createCdpReader({ frameTimeoutMs = FRAME_TIMEOUT_MS, tabTimeoutMs = tab
       // A tab that times out (or fails) keeps every frame already read — a
       // filled secret there still locks, a seen one fails the rest closed —
       // plus one unreadable entry for what was not read.
-      try { frames = await withTimeout(readTab(ctx, page, expression, read), tabTimeoutMs, "tab probe"); } catch { frames = [...read, { url, result: null }]; }
+      try { frames = await withTimeout(readTab(ctx, page, expression, read), tabTimeoutMs, "tab probe"); } catch { frames = [...read, { url, result: null, why: "tab-timeout" }]; }
       return { key: page, url, frames };
     }));
     return { tabs };
@@ -593,6 +609,7 @@ function createLock({ getContext, accounts = KNOWN_ACCOUNTS, notice = () => {}, 
     const closedTabs = []; // hosts of the tabs that failed closed (episode log)
     const kinds = new Set();
     const failedNow = new Map(); // tab key → its page (origin + path)
+    const whyFrames = []; // log-only (ask as-ops/ask-iztgkc): {host, why, parent?} of each unreadable frame on a tab that failed closed
     for (const t of tabs) {
       present.add(t.key);
       let seen = 0;
@@ -616,7 +633,10 @@ function createLock({ getContext, accounts = KNOWN_ACCOUNTS, notice = () => {}, 
       const seenHere = seen > 0 || (samePage && mem.seen);
       if (!reason && urlRules && matchSignInPage(t.url, accounts)) reason = `a tab is on a known account's sign-in page (${hostOf(t.url)})`;
       // Round 5 item 1: a frame whose probe world could not be verified locks its tab outright.
-      if (stale > 0 || (unreadable > 0 && (seenHere || signInFrame))) { closedTabs.push(hostOf(t.url)); failedNow.set(t.key, pageKey(t.url)); }
+      if (stale > 0 || (unreadable > 0 && (seenHere || signInFrame))) {
+        closedTabs.push(hostOf(t.url)); failedNow.set(t.key, pageKey(t.url));
+        for (const f of t.frames) if (!f.result || typeof f.result !== "object") whyFrames.push({ host: urlShape(f.url), why: f.stale ? "stale" : (f.why || "unknown"), ...(f.why === "not-described" ? { parent: urlShape(f.parentUrl) } : {}) });
+      }
       if (!reason && stale > 0) reason = `${stale} frame(s) of a tab could not be read in a verified isolated world — fail closed`;
       if (!reason && unreadable > 0 && (seenHere || signInFrame)) {
         reason = `${unreadable} frame(s) of a tab could not be read while ${signInFrame ? `a sign-in frame (${signInFrame}) is open there` : "a password field was seen there"} — fail closed`;
@@ -648,7 +668,8 @@ function createLock({ getContext, accounts = KNOWN_ACCOUNTS, notice = () => {}, 
             const byFill = filled > 0;
             const hosts = byFill ? filledTabs : closedTabs;
             current = { reason: byFill ? "filled" : "unreadable", kinds: byFill ? [...kinds].sort() : [], tabs: hosts.length, host: hosts[0] || null, at: Date.now() };
-            episode({ event: "lock", reason: current.reason, kinds: current.kinds, tabs: current.tabs, host: current.host });
+            // An unreadable lock also logs which frames and why (hosts / url shapes only; at most 10).
+            episode({ event: "lock", reason: current.reason, kinds: current.kinds, tabs: current.tabs, host: current.host, ...(byFill ? {} : { frames: whyFrames.slice(0, 10) }) });
           } else if (current) {
             episode({ event: "unlock", reason: current.reason, kinds: current.kinds, tabs: current.tabs, host: current.host, durationMs: Date.now() - current.at });
             current = null;
@@ -674,5 +695,5 @@ function createLock({ getContext, accounts = KNOWN_ACCOUNTS, notice = () => {}, 
 
 module.exports = {
   createLock, createCdpReader, createSessionFills, secretProbe, EXEMPT, LOCK_TEXT, DEFAULT_LOCK_TEXT, CHALLENGE_HOST, StaleWorldError,
-  SESSION_FILLS_MAX, SESSION_FILLS_TTL_MS, SESSION_FILLS_MIN,
+  SESSION_FILLS_MAX, SESSION_FILLS_TTL_MS, SESSION_FILLS_MIN, urlShape,
 };

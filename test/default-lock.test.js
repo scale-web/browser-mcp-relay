@@ -12,7 +12,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const crypto = require("node:crypto");
-const { createLock, createSessionFills, secretProbe, DEFAULT_LOCK_TEXT, LOCK_TEXT } = require("../src/plainflags-lock.js");
+const { createLock, createSessionFills, secretProbe, DEFAULT_LOCK_TEXT, LOCK_TEXT, urlShape } = require("../src/plainflags-lock.js");
 const { createDefaultLockPolicy, screenshotFiles, RECOVERY_HINT, RECOVERY_AFTER_MS } = require("../src/default-lock.js");
 const { RelayServer } = require("../src/relay-server.js");
 const requestBodyFilter = require("../src/request-body-filter.js");
@@ -467,7 +467,8 @@ test("A77 round 2 (F2): an unreadable-frame lock logs reason \"unreadable\" with
   await lock.probe();
   tabs = [{ key: "A", url: "https://a.example/f", frames: [{ url: "https://a.example/f", result: { seen: 0, filled: 0, own: 0, kinds: [] } }, { url: "https://pay.example/x", result: null }] }];
   assert.strictEqual((await lock.probe()).locked, true);
-  assert.deepStrictEqual(calls, [{ event: "lock", reason: "unreadable", kinds: [], tabs: 1, host: "a.example" }]);
+  // 2026-12-04 (ask as-ops/ask-iztgkc): an unreadable lock also names its frames â€” host only (the "/x" path is gone) and why
+  assert.deepStrictEqual(calls, [{ event: "lock", reason: "unreadable", kinds: [], tabs: 1, host: "a.example", frames: [{ host: "pay.example", why: "unknown" }] }]);
   const plainCalls = [];
   const plain = createLock({ getContext: () => ({}), accounts: [], readTabs: async () => ({ tabs: [{ key: "P", url: "https://p.example/", frames: [{ url: "https://p.example/", result: { seen: 1, filled: 1 } }] }] }), episode: (e) => plainCalls.push(e) });
   assert.strictEqual((await plain.probe()).locked, true);
@@ -718,4 +719,34 @@ test("2026-12-04 recovery (review round 2): the 10 minutes are counted PER TAB â
   w.later(RECOVERY_AFTER_MS);
   await w.lock.probe();
   assert.deepStrictEqual(await w.policy.beforeCall("tabs_close", { index: 1 }), { args: { index: 1 } }, "a ?query / #hash change is the same page");
+});
+
+test("2026-12-04 (ask as-ops/ask-iztgkc): urlShape keeps a host or a scheme shape, never a path, query, fragment or data body", () => {
+  const cases = [["https://checkout.pci.shopifyinc.com/build/x?card=1#f", "checkout.pci.shopifyinc.com"], ["", '""'], [null, '""'], ["about:blank", "about:blank"],
+    ["about:srcdoc", "about:srcdoc"], ["chrome-error://chromewebdata/", "chrome-error:"], ["data:text/html,<p>secret</p>", "data:"], ["blob:https://a.example/123", "blob:"], ["not a url", "?"]];
+  for (const [u, want] of cases) assert.strictEqual(urlShape(u), want, String(u));
+});
+
+test("2026-12-04 (ask as-ops/ask-iztgkc): an unreadable lock's episode lists each unreadable frame of the failed tab with its why (and a not-described frame's parent), at most 10; a filled lock adds no frames", async () => {
+  const calls = [];
+  let tabs = [{ key: "A", url: "https://admin.example/s/x", frames: [{ url: "https://admin.example/s/x", result: { seen: 1, filled: 0 } }] }];
+  const lock = createLock({ getContext: () => ({}), accounts: [], mode: "default", readTabs: async () => ({ tabs }), episode: (e) => calls.push(e) });
+  await lock.probe();
+  tabs = [{ key: "A", url: "https://admin.example/s/x", frames: [
+    { url: "https://admin.example/s/x", result: { seen: 1, filled: 0 } },
+    { url: "", result: null, why: "not-described", parentUrl: "https://checkout.example/p?q=1" },
+    { url: "https://pci.example/card", result: null, why: "eval-timeout" },
+    { url: "https://x.example/", result: null, stale: true, why: "stale" },
+    { url: "https://y.example/", result: null, why: "no-session" },
+  ] }, { key: "B", url: "https://other.example/", frames: [{ url: "https://other.example/", result: { seen: 0, filled: 0 } }, { url: "https://z.example/", result: null, why: "eval-error" }] }];
+  assert.strictEqual((await lock.probe()).locked, true);
+  assert.deepStrictEqual(calls.at(-1).frames, [{ host: '""', why: "not-described", parent: "checkout.example" }, { host: "pci.example", why: "eval-timeout" }, { host: "x.example", why: "stale" }, { host: "y.example", why: "no-session" }], "tab B did not fail closed: its frame is not listed");
+  const many = createLock({ getContext: () => ({}), accounts: [], mode: "default", episode: (e) => calls.push(e),
+    readTabs: async () => ({ tabs: [{ key: "M", url: "https://m.example/", frames: [{ url: "https://m.example/", result: { seen: 1, filled: 0 } }, ...Array.from({ length: 14 }, (_, i) => ({ url: `https://f${i}.example/`, result: null, why: "eval-error" }))] }] }) });
+  await many.probe();
+  assert.strictEqual(calls.at(-1).frames.length, 10);
+  const filled = createLock({ getContext: () => ({}), accounts: [], mode: "default", episode: (e) => calls.push(e),
+    readTabs: async () => ({ tabs: [{ key: "F", url: "https://f.example/", frames: [{ url: "https://f.example/", result: { seen: 1, filled: 1 } }, { url: "https://g.example/", result: null, why: "eval-error" }] }] }) });
+  await filled.probe();
+  assert.ok(!("frames" in calls.at(-1)), "a filled lock: no frames field");
 });
