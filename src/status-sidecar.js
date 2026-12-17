@@ -149,6 +149,13 @@ function buildRelayStatus({ self, dir, baseDir, mode, clonesRoot, cloneBelongsTo
     braveAlive: self.braveAlive,
     cdpPort: self.cdpPort,
     bravePid: self.bravePid,
+    // src/brave-version.js: the installed app's version and the one this Brave
+    // runs (null = unknown or no Brave). A mismatch means Brave updated itself
+    // in place; the next browser call relaunches it when it safely can.
+    braveVersion: self.braveVersion
+      ? { installed: self.braveVersion.installed, running: self.braveVersion.running, frameworkPresent: self.braveVersion.frameworkPresent }
+      : null,
+    braveVersionMismatch: !!(self.braveVersion && self.braveVersion.mismatch),
     metaGuard,
   };
   if (mode === "clone") {

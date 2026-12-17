@@ -284,6 +284,33 @@ if (lsofBin) {
   });
 }
 
+// $HARNESS_DIR/brave-versions = {"installed":"2.0","running":{"brave-1":"1.0"}}:
+// what the relay's Brave-version check sees (src/brave-version.js), re-read on
+// every check — the installed version, and per fake Brave id the version it
+// runs (default: the installed one, as for a fresh launch). Each check is
+// logged to $HARNESS_DIR/version-checks. Absent: the real check, which reads
+// nothing for /fake/brave (no .app).
+{
+  const realVersion = require(path.join(SRC, "brave-version.js"));
+  const file = path.join(dir, "brave-versions");
+  stubModule(path.join(SRC, "brave-version.js"), {
+    ...realVersion,
+    createVersionCheck: (o) => {
+      const real = realVersion.createVersionCheck(o);
+      return {
+        check: (args) => {
+          let v;
+          try { v = JSON.parse(fs.readFileSync(file, "utf8")); } catch { return real.check(args); }
+          const id = args.handle ? args.handle.id : null;
+          fs.appendFileSync(path.join(dir, "version-checks"), `${id || "none"}\n`);
+          const running = id ? ((v.running && v.running[id]) || v.installed) : null;
+          return { installed: v.installed, running, mismatch: !!(v.installed && running && v.installed !== running), frameworkPresent: null };
+        },
+      };
+    },
+  });
+}
+
 function killCurrentBrave() {
   const h = current;
   fs.writeFileSync(path.join(dir, "brave-alive"), "dead");

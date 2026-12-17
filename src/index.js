@@ -39,6 +39,7 @@ const { UNREACHABLE_WS_ENDPOINT } = require("./cdp-identity.js");
 const profileLock = require("./profile-lock.js");
 const { installMetaGuard, installWatchdog } = require("./meta-guard.js");
 const { StatusSidecar, buildRelayStatus, modeAnnouncement, readSidecar, SIDECAR_NAME } = require("./status-sidecar.js");
+const { createVersionCheck, relaunchIfOutdated } = require("./brave-version.js");
 const { tools: ownTools } = require("./own-tools/index.js");
 const { reset: resetUpstreamSync } = require("./own-tools/_upstream-sync.js");
 const { noteLaunchedPages } = require("./own-tools/tabs-new.js");
@@ -511,6 +512,11 @@ async function main() {
   let bridge = null;
   let braveLaunchPromise = null;
   let guardReinstallPromise = null;
+  // Brave updated in place under a running Brave (src/brave-version.js): set
+  // while relaunchIfBraveOutdated closes the old one; every ensureBrave waits
+  // for it, so no call attaches to (or launches beside) a closing Brave.
+  let versionRelaunchPromise = null;
+  const versionCheck = createVersionCheck();
   // Meta-guard and mode notices for the next tool result (RelayServer prefixes
   // them as separate leading text items).
   const pendingNotices = [];
@@ -632,6 +638,10 @@ async function main() {
     // BACKLOG "A Brave relaunched during a SIGTERM shutdown is never closed"
     // (spec v4 amendment 4): no launch or attach once shutdown has begun.
     if (relayShuttingDown) throw new Error("relay shutting down — not launching Brave");
+    if (versionRelaunchPromise) await versionRelaunchPromise;
+    // An out-of-date Brave is closed here (only when no other call runs and the
+    // lock is off), and a new one launched below.
+    if (bridge) await relaunchIfBraveOutdated();
     if (bridge) {
       // The guard's own CDP session died (Brave is still up): re-arm it before
       // anything else runs in this browser. Fail closed if it cannot be.
@@ -876,6 +886,53 @@ async function main() {
     const b = await braveLaunchPromise;
     if (launchNotice && call) call.launchNotice = launchNotice;
     return b;
+  }
+
+  /** Brave's exe path for the version reads (macOS only; null when unknown). */
+  function versionBravePath() {
+    if (process.platform !== "darwin") return null;
+    if (pool.CONFIG.bravePath) return pool.CONFIG.bravePath;
+    try { return require("./detect-browser.js").detectBravePath({ env: RELAY_ENV }); } catch { return null; }
+  }
+  /** { installed, running, mismatch, frameworkPresent } for this relay's Brave (running null with no Brave). */
+  function braveVersionState() {
+    return versionCheck.check({ handle: bridge, bravePid: bridge ? sidecar.data.bravePid : null, bravePath: versionBravePath() });
+  }
+  let versionDeferLogged = null;
+  /**
+   * Brave updated itself in place while this relay's Brave ran (2026-12-17,
+   * plan B): that Brave cannot start new helpers, so new tabs fail. Close OUR
+   * handle the idle reaper's way (forgetBrave + closeBraveHard — never a
+   * signal to a pid found by ps) so ensureBrave launches the new version —
+   * only while this call is the only one running and the secret-on-page lock
+   * is off (someone may be typing a password). Otherwise keep the old Brave
+   * and say so. Unknown versions never relaunch.
+   */
+  async function relaunchIfBraveOutdated() {
+    const b = bridge;
+    const state = braveVersionState();
+    if (!state.mismatch) return;
+    const r = await relaunchIfOutdated({
+      state,
+      inFlight: () => inFlightRequests,
+      probeLock: () => policy.lock.probe(),
+      relaunch: () => (versionRelaunchPromise = (async () => {
+        forgetBrave(b);
+        await closeBraveHard(b);
+      })().finally(() => { versionRelaunchPromise = null; })),
+    });
+    const what = `Brave was updated while this browser was open (running ${state.running}, installed ${state.installed})`;
+    if (r.action === "relaunched") {
+      process.stderr.write(`[mcp-relay] ${what} — closed it; launching the new version\n`);
+      reapLog.write("version-relaunch", { running: state.running, installed: state.installed });
+      pushNotice(`[browser-mcp-relay] ${what}: the relay closed its old Brave and launched the new version. Its open tabs were closed; logins are kept.`);
+    } else if (r.action === "deferred") {
+      if (versionDeferLogged !== r.reason) {
+        versionDeferLogged = r.reason;
+        process.stderr.write(`[mcp-relay] ${what} — not relaunched: ${r.reason}\n`);
+      }
+      pushNotice(`[browser-mcp-relay] ${what}; new tabs may fail to open. Not relaunched now: ${r.reason}. It relaunches on the next browser call once no other call runs and the lock is off (open tabs close; logins are kept).`);
+    }
   }
 
   /** Drop every reference to Brave handle `l` (it is closing or dead). */
@@ -1183,6 +1240,7 @@ async function main() {
       braveAlive: !!bridge,
       cdpPort: port,
       bravePid: sidecar.data.bravePid,
+      braveVersion: braveVersionState(),
       conflict: sidecar.data.conflict || null,
     },
     dir,
