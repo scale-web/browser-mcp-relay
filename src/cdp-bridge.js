@@ -396,6 +396,11 @@ async function launchBrave({
     // requires `--test-type=webdriver`, which suppresses Brave's password-
     // manager UI.
     ignoreHTTPSErrors: allowInsecureTls,
+    // Playwright adds --no-sandbox unless this is exactly true
+    // (playwright-core lib/server/chromium/chromium.js: `if
+    // (options.chromiumSandbox !== true) chromeArguments.push("--no-sandbox")`).
+    // Brave's own launch is sandboxed; the relay's Brave holds real logins.
+    chromiumSandbox: true,
     handleSIGINT: false,
     handleSIGTERM: false,
   };
