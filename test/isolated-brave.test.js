@@ -141,6 +141,25 @@ test("T-codesign: the running Brave has ONE --disable-features, holding MacAppCo
   }
 });
 
+test("T-sandbox: no --no-sandbox on the running Brave or any of its helpers, and a page still renders (chromiumSandbox: true)", ISO, async () => {
+  const { dir, h } = await launch("tsandbox-");
+  try {
+    const pg = await h.context.newPage();
+    await pg.goto("data:text/html,<title>SANDBOXED</title><p>ok</p>");
+    assert.strictEqual(await pg.evaluate(() => document.title), "SANDBOXED", "a renderer started and ran script");
+    const pid = mainBravePid(dir);
+    assert.ok(pid, "main Brave pid found");
+    const rows = spawnSync("ps", ["-axo", "pid=,ppid=,args=", "-ww"], { encoding: "utf8" }).stdout.split("\n")
+      .map((l) => l.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/)).filter(Boolean)
+      .map((m) => ({ pid: Number(m[1]), ppid: Number(m[2]), args: m[3] }));
+    const own = rows.filter((r) => r.pid === pid || r.ppid === pid);
+    assert.ok(own.length >= 2, `main + at least one helper, got ${own.length}`);
+    for (const r of own) assert.doesNotMatch(r.args, /--no-sandbox(\s|$)/, `pid ${r.pid}: ${r.args.slice(0, 200)}`);
+  } finally {
+    await closeBrave(h);
+  }
+});
+
 test("the profile flock is not inherited by a real launched Brave", ISO, async () => {
   const dir = homeTmp("flock-inherit-");
   const claim = lock.claimDir(dir);

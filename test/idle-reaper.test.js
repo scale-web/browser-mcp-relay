@@ -64,7 +64,9 @@ test("closeBraveHard never throws (null handle, throwing close)", async () => {
 
 test("index.js arms an idle reaper from BROWSER_RELAY_IDLE_MINUTES with a 45min default", () => {
   assert.ok(/BROWSER_RELAY_IDLE_MINUTES/.test(INDEX_SRC));
-  assert.ok(/\?\s*45\s*$/m.test(INDEX_SRC) || /:\s*45\b/.test(INDEX_SRC), "default must be 45 minutes");
+  assert.ok(/\bDEFAULT_IDLE_MINUTES\s*=\s*45\s*;/.test(INDEX_SRC), "default must be 45 minutes");
+  assert.ok(/idleMinutesRaw === ""\)\s*\?\s*DEFAULT_IDLE_MINUTES\s*$/m.test(INDEX_SRC),
+    "an unset BROWSER_RELAY_IDLE_MINUTES must fall back to DEFAULT_IDLE_MINUTES");
   assert.ok(/tick\.unref\(\)/.test(INDEX_SRC), "reaper interval must be unref'd");
 });
 

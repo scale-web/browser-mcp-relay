@@ -128,7 +128,14 @@ stubModule(path.join(SRC, "cdp-bridge.js"), {
   },
   attachBrave: async ({ port, wsEndpoint }) => fakeBrave(port, true, wsEndpoint),
   closeBrave: async (h) => { if (h) { log(`brave-closed ${h.id}`); h.context.emit("close"); } },
-  closeBraveHard: async (h) => { if (h) { log(`brave-closed ${h.id} hard`); h.context.emit("close"); } },
+  // $HARNESS_DIR/close-hard-hang: a hard close never settles (a wedged
+  // renderer hanging context.close()); it still logs that it was asked.
+  closeBraveHard: async (h) => {
+    if (!h) return;
+    log(`brave-closed ${h.id} hard`);
+    if (fs.existsSync(path.join(dir, "close-hard-hang"))) await new Promise(() => {});
+    h.context.emit("close");
+  },
   testLaunchRequested: () => false,
   assertTestLaunchAllowed: () => {},
 });
@@ -280,6 +287,50 @@ if (lsofBin) {
       return realOverlap.frontmostPid({ ...opts, _execFile: (c, a, o, cb) => (v === "fail"
         ? cb(Object.assign(new Error("harness lsappinfo failed"), { code: "EHARNESS" }), "", "")
         : cb(null, answer[a[0]], "")) });
+    },
+  });
+}
+
+// $HARNESS_DIR/brave-versions = {"installed":"2.0","running":{"brave-1":"1.0"}}:
+// what the relay's Brave-version check sees (src/brave-version.js), re-read on
+// every check — the installed version, and per fake Brave id the version it
+// runs (default: the installed one, as for a fresh launch). Each check is
+// logged to $HARNESS_DIR/version-checks. Absent: the real check, which reads
+// nothing for /fake/brave (no .app).
+// $HARNESS_DIR/exit-wait-ms = N: the relaunch's wait for an attached Brave's
+// pid to exit is N ms instead of 10 s (the real, signal-free wait otherwise);
+// each wait logs "HARNESS exit-wait <pid> <gone>".
+// $HARNESS_DIR/stuck-backoff-ms = N: the version relaunch's backoff on a pid
+// that ignored a close is N ms instead of 10 min (re-read on every check).
+{
+  const realVersion = require(path.join(SRC, "brave-version.js"));
+  const file = path.join(dir, "brave-versions");
+  stubModule(path.join(SRC, "brave-version.js"), {
+    ...realVersion,
+    waitForPidExit: async (pid, o = {}) => {
+      let ms = null;
+      try { ms = Number(fs.readFileSync(path.join(dir, "exit-wait-ms"), "utf8")); } catch { /* real bound */ }
+      const gone = await realVersion.waitForPidExit(pid, { ...o, ...(ms > 0 ? { timeoutMs: ms } : {}) });
+      log(`exit-wait ${pid} ${gone}`);
+      return gone;
+    },
+    versionStuckBackoffMs: () => {
+      let ms = null;
+      try { ms = Number(fs.readFileSync(path.join(dir, "stuck-backoff-ms"), "utf8")); } catch { /* real window */ }
+      return ms > 0 ? ms : realVersion.versionStuckBackoffMs();
+    },
+    createVersionCheck: (o) => {
+      const real = realVersion.createVersionCheck(o);
+      return {
+        check: (args) => {
+          let v;
+          try { v = JSON.parse(fs.readFileSync(file, "utf8")); } catch { return real.check(args); }
+          const id = args.handle ? args.handle.id : null;
+          fs.appendFileSync(path.join(dir, "version-checks"), `${id || "none"}\n`);
+          const running = id ? ((v.running && v.running[id]) || v.installed) : null;
+          return { installed: v.installed, running, mismatch: !!(v.installed && running && v.installed !== running), frameworkPresent: null };
+        },
+      };
     },
   });
 }

@@ -20,6 +20,9 @@ test("sidecar: activity is written at most once per interval; state changes are 
     const p = path.join(dir, SIDECAR_NAME);
     const ino0 = fs.statSync(p).ino;
     assert.strictEqual(fs.statSync(p).mode & 0o777, 0o600);
+    const d0 = JSON.parse(fs.readFileSync(p, "utf8"));
+    assert.strictEqual(d0.braveVersion, null, "Brave-version fields are always present (null / false with no Brave)");
+    assert.strictEqual(d0.braveVersionMismatch, false);
     now += 10_000;
     s.update({ lastToolCallAt: "t1" });
     assert.strictEqual(JSON.parse(fs.readFileSync(p, "utf8")).lastToolCallAt, null, "throttled: not written within the minute");
@@ -28,6 +31,10 @@ test("sidecar: activity is written at most once per interval; state changes are 
     assert.strictEqual(d.cdpPort, 4242, "a Brave state change is written at once");
     assert.strictEqual(d.lastToolCallAt, "t1", "and carries the pending activity");
     assert.notStrictEqual(fs.statSync(p).ino, ino0, "replaced by rename, never truncated in place");
+    s.update({ braveVersion: { installed: "2.0.0", running: "1.0.0", frameworkPresent: false }, braveVersionMismatch: true }, { force: true });
+    const dv = JSON.parse(fs.readFileSync(p, "utf8"));
+    assert.deepStrictEqual(dv.braveVersion, { installed: "2.0.0", running: "1.0.0", frameworkPresent: false });
+    assert.strictEqual(dv.braveVersionMismatch, true);
     now += 61_000;
     s.update({ lastToolCallAt: "t2" });
     assert.strictEqual(JSON.parse(fs.readFileSync(p, "utf8")).lastToolCallAt, "t2", "written once the minute has passed");

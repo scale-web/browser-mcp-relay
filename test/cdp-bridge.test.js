@@ -173,6 +173,34 @@ test("launchBrave: ignoreHTTPSErrors is NOT enabled without opt-in", async () =>
   });
 });
 
+// Playwright appends --no-sandbox unless launchOpts.chromiumSandbox is exactly
+// true (playwright-core lib/server/chromium/chromium.js). Assert the option AND
+// the argv Playwright's real defaultArgs() builds from the captured options, in
+// every relay launch shape (headful, headless, plain-flags). No browser starts.
+test("launchBrave: chromiumSandbox is true, so --no-sandbox never reaches Brave (headful, headless, plain-flags)", async () => {
+  const { createPlaywright } = require("playwright-core/lib/server");
+  const pwChromium = createPlaywright({ sdkLanguage: "javascript" }).chromium;
+  const pfDir = path.join(SAFE_UDD, "pf-sandbox");
+  fs.mkdirSync(pfDir, { recursive: true });
+  const shapes = [
+    { userDataDir: SAFE_UDD, headless: false },
+    { userDataDir: SAFE_UDD, headless: true },
+    { userDataDir: pfDir, headless: true, profileMode: "plainflags" },
+    { userDataDir: pfDir, headless: false, profileMode: "plainflags" },
+  ];
+  for (const shape of shapes) {
+    await withMockChromium(async (fresh, captured) => {
+      await fresh.launchBrave({ ...shape, executablePath: "/fake/brave" });
+      const o = captured.launchOpts;
+      assert.strictEqual(o.chromiumSandbox, true, `${JSON.stringify(shape)}: chromiumSandbox must be exactly true`);
+      assert.ok(!o.args.includes("--no-sandbox"), `${JSON.stringify(shape)}: --no-sandbox in args`);
+      const argv = (await pwChromium.defaultArgs(o, true, shape.userDataDir))
+        .filter((a) => o.ignoreDefaultArgs.indexOf(a) === -1);
+      assert.ok(!argv.includes("--no-sandbox"), `${JSON.stringify(shape)}: Playwright's argv carries --no-sandbox`);
+    });
+  }
+});
+
 test("W0-7: launchBrave with proxyUrl=null still strips BROWSER_RELAY_* from env", async () => {
   // Pre-W0-7: when proxyUrl was null, no `env` was set on launchOpts and
   // Playwright passed process.env wholesale (BROWSER_RELAY_* leaked).
