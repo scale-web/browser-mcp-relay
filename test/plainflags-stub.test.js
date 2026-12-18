@@ -908,7 +908,7 @@ test("e2e: the client dies abruptly (its stderr pipe closed, then stdin EOF) —
   }
 });
 
-test("e2e: Claude Code's shutdown sequence while the real relay is still launching Brave — nothing left within ~1.5 s of the SIGKILL", E2E, async () => {
+test("e2e: Claude Code's shutdown sequence while the real relay is still launching Brave — nothing left within ~3 s of the SIGKILL", E2E, async () => {
   const { server, home, proj, env, url } = await realSetup("ccstop");
   const s = startStub({ real: true, env, cwd: proj });
   let tree = [];
@@ -920,10 +920,17 @@ test("e2e: Claude Code's shutdown sequence while the real relay is still launchi
     assert.ok(homeBraves(home).length > 0, "Brave is launching");
     tree = descendants(s.child.pid);
     const killedAt = await claudeCodeShutdown(s.child);
-    const end = killedAt + 1500;
+    // Budget 3 s (was 1.5 s). After the second signal the stub SIGKILLs the
+    // relay only; Brave then exits ON ITS OWN when Playwright's pipe closes
+    // (docs/REFERENCE.md, round 4), so this time is Brave's own teardown of a
+    // half-launched browser, which has no deadline of its own and stretches
+    // with CPU load: ~0.13 s measured idle, ~1.1 s seen under a loaded suite,
+    // past 1.5 s at times. The failures this guards are an orphaned relay
+    // (~65 s at ~100 % CPU) or a Brave that never exits; 3 s still catches both.
+    const end = killedAt + 3000;
     while ((tree.some(alive) || homeBraves(home).length) && Date.now() < end) await sleep(50);
     const left = [...new Set([...tree.filter(alive), ...homeBraves(home)])];
-    assert.deepStrictEqual(left, [], `still running 1.5 s after the SIGKILL: ${left.join(", ")}`);
+    assert.deepStrictEqual(left, [], `still running 3 s after the SIGKILL: ${left.join(", ")}`);
     process.stderr.write(`[plainflags-stub e2e] Claude Code's shutdown during a Brave launch: nothing left ${Date.now() - killedAt} ms after the SIGKILL\n`);
   } finally {
     await s.stop();

@@ -176,9 +176,15 @@ test("standardLocations returns 12 paths on Windows (4 channels × 3 roots) in e
   // (Program Files / Program Files (x86) / LOCALAPPDATA) = 12.
   assert.strictEqual(locs.length, 12);
   // Stable channel listed first so it wins on multi-channel installs.
-  assert.match(locs[0], /^C:\\PF\\BraveSoftware\\Brave-Browser\\/);
-  assert.match(locs[1], /^C:\\PF86\\BraveSoftware\\Brave-Browser\\/);
-  assert.match(locs[2], /^C:\\Users\\u\\AppData\\Local\\BraveSoftware\\Brave-Browser\\/);
+  // The win32 branch joins with the HOST's path module (production only calls
+  // it on Windows, where that is path.win32 and the result is all
+  // backslashes). Expect what the host's path.join gives, so this passes on
+  // the Windows CI exactly as before and is deterministic on macOS/Linux,
+  // where the joins come out as "C:\PF/BraveSoftware/…".
+  const exe = (root) => path.join(root, "BraveSoftware", "Brave-Browser", "Application", "brave.exe");
+  assert.strictEqual(locs[0], exe("C:\\PF"));
+  assert.strictEqual(locs[1], exe("C:\\PF86"));
+  assert.strictEqual(locs[2], exe("C:\\Users\\u\\AppData\\Local"));
   // Beta after stable.
   assert.match(locs[3], /Brave-Browser-Beta/);
   // Pre-release channels included.

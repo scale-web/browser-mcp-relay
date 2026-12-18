@@ -338,6 +338,16 @@ test("ReapLog: 8 concurrent writers rotate once; .1 holds the full rotated file"
 const REAPED = /reaping Brave \+ upstream/g;
 const relayLog = (r) => readLog(path.join(r.dir, "cache", REAP_LOG_NAME));
 const sidecarOf = (r) => JSON.parse(fs.readFileSync(path.join(r.profileDir, ".mcp-relay-status.json"), "utf8"));
+/** The sidecar once `pred` holds for it (or after 3 s, so the caller's assert
+ *  shows the diff). The relay writes a hold's "held" / "released" log line
+ *  BEFORE its sidecar update — two separate writes — so a test that waited on
+ *  the log line can read the sidecar in between on a loaded machine. 3 s is
+ *  far below the sidecar's 60 s periodic write, so passing still proves the
+ *  hold was written to it at once. */
+async function sidecarWhen(r, pred) {
+  await waitFor(() => { try { return pred(sidecarOf(r)); } catch { return false; } }, 3000, "sidecar").catch(() => {});
+  return sidecarOf(r);
+}
 
 /** A fake lsof that records each call and reports "no sockets". */
 function countingLsof() {
@@ -424,8 +434,9 @@ test("relay: an external-client hold logs 'held' once, again when the pid set ch
     assert.deepStrictEqual(held[1].heldBy.map((h) => h.pid), [ext1.pid, ext2.pid].sort((a, b) => a - b));
 
     // Hold start/change are written to the sidecar at once.
-    const side = sidecarOf(r);
-    assert.deepStrictEqual(side.reapHeldBy && side.reapHeldBy.pids, held[1].heldBy.map((h) => h.pid));
+    const want = held[1].heldBy.map((h) => h.pid);
+    const side = await sidecarWhen(r, (s) => s.reapHeldBy && s.reapHeldBy.pids.join() === want.join());
+    assert.deepStrictEqual(side.reapHeldBy && side.reapHeldBy.pids, want);
     assert.match(side.reapHeldBy.since, /Z$/);
 
     // The Brave going away ends the hold: "released", reapHeldBy cleared.
@@ -505,7 +516,8 @@ test("relay: a hold is released (and logged) on an MCP call, on a keep-alive tak
     const evs = () => relayLog(r);
     const n = (e) => evs().filter((x) => x.event === e).length;
     await waitFor(() => n("held") === 1, 6000, "hold #1");
-    assert.deepStrictEqual(sidecarOf(r).reapHeldBy.pids, [ext.pid]);
+    const side1 = await sidecarWhen(r, (s) => s.reapHeldBy && s.reapHeldBy.pids.join() === String(ext.pid));
+    assert.deepStrictEqual(side1.reapHeldBy && side1.reapHeldBy.pids, [ext.pid]);
 
     // 1. An MCP call ends the idle state → released (mcp-call), sidecar cleared.
     assert.strictEqual((await r.call()).isError, false);
@@ -521,7 +533,7 @@ test("relay: a hold is released (and logged) on an MCP call, on a keep-alive tak
     toucher = setInterval(() => { const t = Date.now() / 1000; try { fs.utimesSync(ka, t, t); } catch {} }, 100);
     await waitFor(() => n("released") === 2, 6000, "release when the keep-alive takes over");
     assert.strictEqual(evs().filter((x) => x.event === "released")[1].reason, "keepalive");
-    assert.strictEqual(sidecarOf(r).reapHeldBy, null);
+    assert.strictEqual((await sidecarWhen(r, (s) => s.reapHeldBy === null)).reapHeldBy, null);
     await waitFor(() => n("keepalive") >= 1, 3000, "keepalive event");
     clearInterval(toucher); toucher = null;
     fs.rmSync(ka);
