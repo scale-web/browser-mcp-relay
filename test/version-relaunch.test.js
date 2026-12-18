@@ -13,6 +13,7 @@
 const test = require("node:test");
 const assert = require("node:assert");
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { startRelay, waitFor, isAlive, listener, cdpClientChild } = require("./helpers/reaper-relay.js");
@@ -116,7 +117,8 @@ test("wiring: the relaunch closes the relay's OWN handle (forgetBrave + closeBra
   assert.match(body, /inFlight: \(\) => inFlightRequests,/);
   assert.match(body, /probeLock: \(\) => policy\.lock\.probe\(\),/);
   assert.match(body, /probeHold: \(\) => externalUseHold\(\),/);
-  assert.match(body, /forgetBrave\(b\);\s+await closeBraveHard\(b\);/);
+  assert.match(body, /forgetBrave\(b\);(\s+\/\/[^\n]*)+\s+const c = await withTimeout\(closeBraveHard\(b\), BRAVE_CLOSE_CAP_MS, /, "the hard close is capped, as the idle reaper's is");
+  assert.match(src, /withTimeout\(idleReapBrave\(\), BRAVE_CLOSE_CAP_MS, /, "the same cap as the idle reaper");
   assert.doesNotMatch(body, /process\.kill|\.kill\(/);
   const hold = src.slice(src.indexOf("async function externalUseHold()"), src.indexOf("\n  }\n", src.indexOf("async function externalUseHold()")));
   assert.match(hold, /freshKeepaliveAgeMs\(dir, idleWindowMs\(\)\)/, "the reaper's own keep-alive check");
@@ -271,6 +273,104 @@ test("a call that arrives while the relaunch waits for an attached Brave that ne
     assert.ok(b && /had not exited after 10 s/.test(b.message), `the waiting call: ${b}`);
     assert.strictEqual(launches(r.dir).length, 1, "neither call launched");
     assert.ok(isAlive(old.pid));
+  } finally {
+    await stopStandIn(old);
+    await r.stop();
+  }
+});
+
+/** A fake lsof (the harness's lsof-bin hook) running `body`; its dir is removed by the caller. */
+function fakeLsof(body) {
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), "relay-fake-lsof-"));
+  fs.writeFileSync(path.join(bin, "lsof"), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  return { bin, lsof: path.join(bin, "lsof") };
+}
+
+test("a hard close that never finishes is capped at 8 s: the call fails saying so (a call waiting on it too), nothing is launched beside it, and the next call is not stuck", { timeout: 40000 }, async () => {
+  const r = await startRelay({ idleMinutes: "0" });
+  try {
+    await go(r);
+    setVersions(r, { installed: "2.0.0", running: { "brave-1": "1.0.0" } });
+    fs.writeFileSync(path.join(r.dir, "close-hard-hang"), "");
+    const t0 = Date.now();
+    const a = go(r).then(() => null, (e) => e);
+    await waitFor(() => r.count(/HARNESS brave-closed brave-1 hard/g) === 1, 5000, "the hard close");
+    const b = go(r).then(() => null, (e) => e);
+    const ea = await a;
+    const took = Date.now() - t0;
+    const eb = await b;
+    assert.ok(ea && /asked its old Brave \(pid unknown\) to close, but the close had not finished after 8 s, so no new Brave was launched for this call/.test(ea.message), String(ea));
+    assert.ok(took >= 7500 && took < 10500, `the call failed after ${took} ms`);
+    assert.ok(eb && /close had not finished after 8 s/.test(eb.message), `the waiting call: ${eb}`);
+    assert.strictEqual(launches(r.dir).length, 1, "nothing launched while the close hung");
+    assert.deepStrictEqual(reapEvents(r).filter((e) => e.event.startsWith("version")).map((e) => [e.event, e.stage, e.waitS]), [["version-relaunch-pending", "close", 8]]);
+    const t1 = Date.now();
+    const res = await go(r);
+    assert.strictEqual(res.res.isError, undefined, res.text);
+    assert.ok(Date.now() - t1 < 3000, `the next call took ${Date.now() - t1} ms`);
+    assert.deepStrictEqual(launches(r.dir).map((l) => l.split(" ")[0]), ["brave-1", "brave-2"], "the next call launches");
+  } finally {
+    await r.stop();
+  }
+});
+
+test("a failed lsof (the CDP-client check cannot answer) holds the relaunch", T, async () => {
+  const f = fakeLsof("echo 'lsof: harness failure' >&2\nexit 2");
+  const r = await startRelay({ idleMinutes: "0", files: { "lsof-bin": f.lsof } });
+  try {
+    await go(r);
+    setVersions(r, { installed: "2.0.0", running: { "brave-1": "1.0.0" } });
+    const held = await go(r);
+    assert.strictEqual(held.res.isError, undefined, held.text);
+    assert.strictEqual(r.count(/HARNESS brave-closed/g), 0, "not closed");
+    assert.strictEqual(launches(r.dir).length, 1);
+    assert.ok(held.notices.some((t) => /Not relaunched now: the check for scripts on this Brave's CDP port failed \(lsof failed \(2: lsof: harness failure\)\)/.test(t)), held.notices.join("\n"));
+  } finally {
+    await r.stop();
+    fs.rmSync(f.bin, { recursive: true, force: true });
+  }
+});
+
+test("an attached Brave that dies on its own during the hold check: the relaunch still waits on ITS pid (read before the checks) and launches", T, async () => {
+  const old = standIn();
+  const f = fakeLsof(': > "$(dirname "$0")/ran"\nsleep 2\nexit 1'); // no sockets, after 2 s
+  const r = await startRelay({ idleMinutes: "0", files: { "exit-wait-ms": "3000", "lsof-bin": f.lsof, attachable: JSON.stringify({ pid: old.pid, port: 10043, wsEndpoint: "ws://127.0.0.1:10043/devtools/browser/attach-4" }) } });
+  try {
+    await go(r);
+    setVersions(r, { installed: "2.0.0", running: { "brave-1": "1.0.0" } });
+    fs.rmSync(path.join(r.dir, "attachable"));
+    const pending = go(r);
+    await waitFor(() => fs.existsSync(path.join(f.bin, "ran")), 5000, "the hold check (lsof) running");
+    await r.killBrave(); // Playwright's close event: forgetBrave clears the sidecar's pid
+    await stopStandIn(old);
+    const res = await pending;
+    assert.strictEqual(res.res.isError, undefined, res.text);
+    assert.strictEqual(r.count(new RegExp(`HARNESS exit-wait ${old.pid} true`, "g")), 1, "waited on the old pid, not on null");
+    assert.deepStrictEqual(launches(r.dir), ["brave-1 port=10043 attached=true", "brave-2 port=10032 attached=false"]);
+  } finally {
+    await stopStandIn(old);
+    await r.stop();
+    fs.rmSync(f.bin, { recursive: true, force: true });
+  }
+});
+
+test("backoff: an attached Brave that ignored the close is re-attached, but not closed and waited on again on the next call (a notice instead)", T, async () => {
+  const old = standIn();
+  const r = await startRelay({ idleMinutes: "0", files: { "exit-wait-ms": "600", attachable: JSON.stringify({ pid: old.pid, port: 10044, wsEndpoint: "ws://127.0.0.1:10044/devtools/browser/attach-5" }) } });
+  try {
+    await go(r);
+    setVersions(r, { installed: "2.0.0", running: { "brave-1": "1.0.0", "brave-2": "1.0.0" } });
+    let err = null;
+    try { await go(r); } catch (e) { err = e; }
+    assert.ok(err && /had not exited after 10 s/.test(err.message), String(err));
+    await go(r); // re-attaches to the same, still-running Brave
+    assert.deepStrictEqual(launches(r.dir).map((l) => l.split(" ")[0]), ["brave-1", "brave-2"]);
+    const res = await go(r);
+    assert.strictEqual(res.res.isError, undefined, res.text);
+    assert.strictEqual(r.count(/HARNESS brave-closed/g), 1, "not closed again");
+    assert.strictEqual(r.count(/HARNESS exit-wait/g), 1, "not waited on again");
+    assert.ok(res.notices.some((t) => new RegExp(`Not relaunched now: this Brave \\(pid ${old.pid}\\) did not close when the relay last asked it to; the relay tries again in about 10 min`).test(t)), res.notices.join("\n"));
+    assert.ok(isAlive(old.pid), "never signalled");
   } finally {
     await stopStandIn(old);
     await r.stop();

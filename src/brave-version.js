@@ -111,8 +111,9 @@ function createVersionCheck({ readInstalled = readInstalledVersion, readRunning 
 /**
  * Relaunch an out-of-date Brave — only when nothing else could be hurt:
  * `inFlight()` (relay calls running, this one included) must be 1, before AND
- * after the probes; `probeLock()` must say unlocked (a throw counts as
- * locked: someone may be typing a password); and `probeHold()` — the idle
+ * after the probes; `probeLock()` must say unlocked, both before the hold
+ * check and again right after it (a throw counts as locked: someone may be
+ * typing a password); and `probeHold()` — the idle
  * reaper's own holds (a fresh keep-alive file, a script on the CDP port) —
  * must return null (a reason string, or a throw, holds). `relaunch()` is the
  * caller's hard-close of its OWN handle; it resolves false when the old Brave
@@ -123,12 +124,20 @@ function createVersionCheck({ readInstalled = readInstalledVersion, readRunning 
 async function relaunchIfOutdated({ state, inFlight, probeLock, probeHold = async () => null, relaunch }) {
   if (!state || !state.mismatch) return { action: "none" };
   if (inFlight() > 1) return { action: "deferred", reason: "another relay call is running" };
-  let st;
-  try { st = await probeLock(); } catch (e) { st = { locked: true, reason: `the lock probe failed: ${e.message}` }; }
-  if (!st || st.locked) return { action: "deferred", reason: `the secret-on-page lock is on${st && st.reason ? ` (${st.reason})` : ""}` };
+  const lockOn = async () => {
+    let st;
+    try { st = await probeLock(); } catch (e) { st = { locked: true, reason: `the lock probe failed: ${e.message}` }; }
+    return !st || st.locked ? `the secret-on-page lock is on${st && st.reason ? ` (${st.reason})` : ""}` : null;
+  };
+  let why = await lockOn(); // first, so a locked Brave needs no lsof
+  if (why) return { action: "deferred", reason: why };
   let hold;
   try { hold = await probeHold(); } catch (e) { hold = `the check for scripts using this Brave failed: ${e.message}`; }
   if (hold) return { action: "deferred", reason: hold };
+  // Again, right before closing: the hold check can take seconds (lsof), and
+  // a password page opened by hand meanwhile must still hold the relaunch.
+  why = await lockOn();
+  if (why) return { action: "deferred", reason: why };
   if (inFlight() > 1) return { action: "deferred", reason: "another relay call is running" };
   const exited = await relaunch();
   return exited === false ? { action: "close-pending" } : { action: "relaunched" };

@@ -72,6 +72,12 @@ const DEFAULT_IDLE_MINUTES = 45;
 // How long a version relaunch waits for an ATTACHED old Brave to exit after
 // CDP Browser.close before it gives up launching for that call.
 const VERSION_CLOSE_WAIT_MS = 10_000;
+// The cap on a hard close of the relay's own Brave, for the idle reaper and
+// the version relaunch alike: a wedged renderer can hang context.close().
+const BRAVE_CLOSE_CAP_MS = 8000;
+// After an old Brave did not close or exit when a version relaunch asked it
+// to, no relaunch is tried again on that same pid for this long.
+const VERSION_STUCK_BACKOFF_MS = 10 * 60_000;
 
 /**
  * V0-1/V0-2: ensure that if any post-launch step throws, the live Brave
@@ -934,6 +940,9 @@ async function main() {
     return null;
   }
   let versionDeferLogged = null;
+  // { pid, at }: the old Brave a version relaunch last asked to close that did
+  // not close or exit in time (backoff: VERSION_STUCK_BACKOFF_MS).
+  let versionStuck = null;
   /**
    * Brave updated itself in place while this relay's Brave ran (2026-12-17,
    * plan B): that Brave cannot start new helpers, so new tabs fail. Close OUR
@@ -945,23 +954,44 @@ async function main() {
    */
   async function relaunchIfBraveOutdated() {
     const b = bridge;
+    // Read before any await: if this Brave dies on its own during the checks,
+    // forgetBrave clears the sidecar's pid. For an attached Brave this is the
+    // pid attach-first proved owns our dir (used read-only below).
+    const pid = sidecar.data.bravePid;
     const state = braveVersionState();
     if (!state.mismatch) return;
     const what = `Brave was updated while this browser was open (running ${state.running}, installed ${state.installed})`;
     const kept = mode === "clone"
       ? "its profile is kept, but this session clone may be re-seeded from its base profile at the launch, which replaces sign-ins made only in the clone"
       : "its profile (logins) is kept";
+    // Backoff: this same Brave (we are attached to it again, so it is alive)
+    // ignored a close less than VERSION_STUCK_BACKOFF_MS ago — do not close
+    // and wait on it again every other call.
+    if (versionStuck && pid && versionStuck.pid === pid && Date.now() - versionStuck.at < VERSION_STUCK_BACKOFF_MS) {
+      const mins = Math.ceil((VERSION_STUCK_BACKOFF_MS - (Date.now() - versionStuck.at)) / 60_000);
+      pushNotice(`[browser-mcp-relay] ${what}; new tabs may fail to open. Not relaunched now: this Brave (pid ${pid}) did not close when the relay last asked it to; the relay tries again in about ${mins} min, or quit Brave yourself.`);
+      return;
+    }
+    let pendingStage = null;
     const r = await relaunchIfOutdated({
       state,
       inFlight: () => inFlightRequests,
       probeLock: () => policy.lock.probe(),
       probeHold: () => externalUseHold(),
       relaunch: () => (versionRelaunchPromise = (async () => {
-        // Read before forgetBrave clears it: for an attached Brave this is the
-        // pid attach-first proved owns our dir (used read-only below).
-        const pid = sidecar.data.bravePid;
         forgetBrave(b);
-        await closeBraveHard(b);
+        // Capped like the idle reaper's close: a wedged renderer can hang
+        // context.close() forever, and every ensureBrave waits on this
+        // promise. On timeout the handle is already forgotten; launch nothing
+        // this call (the old Brave may still hold the profile).
+        const c = await withTimeout(closeBraveHard(b), BRAVE_CLOSE_CAP_MS, "version relaunch close");
+        if (c.status === "error") throw c.error;
+        if (c.status === "timeout") {
+          pendingStage = "close";
+          versionClosePendingText = `[browser-mcp-relay] ${what}: the relay asked its old Brave (pid ${pid || "unknown"}) to close, `
+            + `but the close had not finished after ${BRAVE_CLOSE_CAP_MS / 1000} s, so no new Brave was launched for this call. Try the call again; the next call checks again.`;
+          return false;
+        }
         // A launched Brave is gone once closeBraveHard returns (Playwright
         // waits for its own child). For an ATTACHED one it only SENT CDP
         // Browser.close: launching now could re-attach to the closing Brave or
@@ -971,6 +1001,7 @@ async function main() {
         if (!b.attached) return true;
         const gone = await waitForPidExit(pid, { timeoutMs: VERSION_CLOSE_WAIT_MS });
         if (!gone) {
+          pendingStage = "exit";
           versionClosePendingText = `[browser-mcp-relay] ${what}: the relay asked its old Brave (pid ${pid || "unknown"}, one it attached to) to close, `
             + `but it had not exited after ${VERSION_CLOSE_WAIT_MS / 1000} s, so no new Brave was launched for this call. Try the call again; the next call checks again.`;
         }
@@ -982,8 +1013,10 @@ async function main() {
       reapLog.write("version-relaunch", { running: state.running, installed: state.installed });
       pushNotice(`[browser-mcp-relay] ${what}: the relay closed its old Brave and launched the new version. Its open tabs were closed; ${kept}.`);
     } else if (r.action === "close-pending") {
-      process.stderr.write(`[mcp-relay] ${what} — closed it, but the attached Brave had not exited after ${VERSION_CLOSE_WAIT_MS / 1000} s; not launching this call\n`);
-      reapLog.write("version-relaunch-pending", { running: state.running, installed: state.installed, waitS: VERSION_CLOSE_WAIT_MS / 1000 });
+      const waitS = (pendingStage === "close" ? BRAVE_CLOSE_CAP_MS : VERSION_CLOSE_WAIT_MS) / 1000;
+      if (pid) versionStuck = { pid, at: Date.now() };
+      process.stderr.write(`[mcp-relay] ${what} — ${pendingStage === "close" ? "its close had not finished" : "the attached Brave had not exited"} after ${waitS} s; not launching this call\n`);
+      reapLog.write("version-relaunch-pending", { running: state.running, installed: state.installed, stage: pendingStage, waitS });
       throw new Error(versionClosePendingText);
     } else if (r.action === "deferred") {
       if (versionDeferLogged !== r.reason) {
@@ -1272,7 +1305,7 @@ async function main() {
         // Cap like shutdown does (G0-7): a wedged renderer can hang
         // context.close() forever; state is already nulled, so on timeout
         // the pre-launch reap or attach-invalidate path cleans up later.
-        const r = await withTimeout(idleReapBrave(), 8000, "idleReapBrave");
+        const r = await withTimeout(idleReapBrave(), BRAVE_CLOSE_CAP_MS, "idleReapBrave");
         if (r.status === "timeout") {
           process.stderr.write(`[mcp-relay] idle Brave reap timed out — orphan will be reaped pre-launch\n`);
         }

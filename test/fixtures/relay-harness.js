@@ -128,7 +128,14 @@ stubModule(path.join(SRC, "cdp-bridge.js"), {
   },
   attachBrave: async ({ port, wsEndpoint }) => fakeBrave(port, true, wsEndpoint),
   closeBrave: async (h) => { if (h) { log(`brave-closed ${h.id}`); h.context.emit("close"); } },
-  closeBraveHard: async (h) => { if (h) { log(`brave-closed ${h.id} hard`); h.context.emit("close"); } },
+  // $HARNESS_DIR/close-hard-hang: a hard close never settles (a wedged
+  // renderer hanging context.close()); it still logs that it was asked.
+  closeBraveHard: async (h) => {
+    if (!h) return;
+    log(`brave-closed ${h.id} hard`);
+    if (fs.existsSync(path.join(dir, "close-hard-hang"))) await new Promise(() => {});
+    h.context.emit("close");
+  },
   testLaunchRequested: () => false,
   assertTestLaunchAllowed: () => {},
 });

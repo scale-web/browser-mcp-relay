@@ -158,7 +158,8 @@ function decide({ state = MISMATCH, inFlight = [1], lock = { locked: false }, ho
   return bv.relaunchIfOutdated({
     state,
     inFlight: () => inFlight[Math.min(i++, inFlight.length - 1)],
-    probeLock: async () => { seen.probe++; if (lock instanceof Error) throw lock; return lock; },
+    // `lock` may be an array: one answer per probe (the last repeats).
+    probeLock: async () => { const l = Array.isArray(lock) ? lock[Math.min(seen.probe, lock.length - 1)] : lock; seen.probe++; if (l instanceof Error) throw l; return l; },
     probeHold: async () => { held.n++; if (hold instanceof Error) throw hold; return hold; },
     relaunch: async () => { seen.relaunch++; return exited; },
   }).then((r) => (held.n > 1 ? assert.fail("hold probed twice") : { ...r, ...seen, ...(held.n ? { held: held.n } : {}) }));
@@ -168,8 +169,20 @@ test("relaunch: mismatch, this call alone, lock off → the relaunch path runs e
   const r = await decide();
   assert.strictEqual(r.action, "relaunched");
   assert.strictEqual(r.relaunch, 1);
-  assert.strictEqual(r.probe, 1, "the lock is probed fresh first");
+  assert.strictEqual(r.probe, 2, "the lock is probed fresh first, and again after the hold check");
   assert.strictEqual(r.held, 1, "and the reaper's holds once");
+});
+
+test("relaunch: a lock that comes on during the hold check (a password page opened by hand) still holds it; a failed re-probe too", async () => {
+  const on = await decide({ lock: [{ locked: false }, { locked: true, reason: "a password field holds a value" }] });
+  assert.strictEqual(on.action, "deferred");
+  assert.match(on.reason, /lock is on \(a password field holds a value\)/);
+  assert.strictEqual(on.held, 1, "the hold check ran in between");
+  assert.strictEqual(on.relaunch, 0);
+  const failed = await decide({ lock: [{ locked: false }, new Error("probe hung")] });
+  assert.strictEqual(failed.action, "deferred");
+  assert.match(failed.reason, /probe failed: probe hung/);
+  assert.strictEqual(failed.relaunch, 0);
 });
 
 test("relaunch: never while the idle reaper's holds apply (keep-alive file, a script on the CDP port), or when that check fails", async () => {
