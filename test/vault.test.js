@@ -224,13 +224,15 @@ test("loadVaultFromEnv: env empty string → explicitly disabled (empty vault)",
   }
 });
 
-test("loadVaultFromEnv: env semicolon-separated paths loads each file", () => {
+test("loadVaultFromEnv: env path.delimiter-separated paths loads each file", () => {
   const csv1 = "name,url,username,password,note\n,https://a.com,u1,p1,\n";
   const csv2 = "name,url,username,password,note\n,https://b.com,u2,p2,\n";
   const f1 = tmpFile(csv1);
   const f2 = tmpFile(csv2);
   const orig = process.env.BROWSER_RELAY_VAULT_FILES;
-  process.env.BROWSER_RELAY_VAULT_FILES = `${f1};${f2}`;
+  // F0-1: the list splits on the platform's PATH delimiter (";" on Windows,
+  // ":" on macOS/Linux), not a hardcoded ";".
+  process.env.BROWSER_RELAY_VAULT_FILES = `${f1}${path.delimiter}${f2}`;
   try {
     const v = loadVaultFromEnv();
     assert.strictEqual(v.totalEntries, 2);
