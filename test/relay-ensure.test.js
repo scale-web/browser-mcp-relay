@@ -348,6 +348,15 @@ test("client: no sidecar, or a dead relay's sidecar → the claim record's live 
     assert.deepStrictEqual(relayFor(prof, cache), { pid: process.pid, socket: ctl.ctlSocketPath(cache, process.pid), dir: prof }, "no sidecar");
     fs.writeFileSync(side, JSON.stringify({ pid: dead, ctlSocket: ctl.ctlSocketPath(cache, dead) }));
     assert.strictEqual(relayFor(prof, cache).pid, process.pid, "a killed relay's sidecar");
+    // A killed relay's sidecar whose pid a non-relay process now has: the claim record wins.
+    const reused = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"]);
+    try {
+      fs.writeFileSync(side, JSON.stringify({ pid: reused.pid, ctlSocket: ctl.ctlSocketPath(cache, reused.pid) }));
+      assert.strictEqual(relayFor(prof, cache).pid, process.pid, "a stale sidecar naming a reused, live pid");
+    } finally {
+      reused.kill();
+    }
+    fs.writeFileSync(side, JSON.stringify({ pid: dead, ctlSocket: ctl.ctlSocketPath(cache, dead) }));
     fs.writeFileSync(rec, JSON.stringify({ v: 2, pid: dead }));
     assert.throws(() => relayFor(prof, cache), (e) => e.code === 3 && /relay pid \d+ is not running/.test(e.message));
     fs.rmSync(side);

@@ -97,10 +97,12 @@ function relayFor(profileDir, cacheRoot) {
   // writes at start (profile-lock.js) names its pid; its socket can then only
   // be <cacheRoot>/ctl/<pid>.sock, checked below like a sidecar's.
   let side = readPidFile(path.join(profileDir, SIDECAR_NAME), "status sidecar", noRelay);
-  if (!side || pidAlive(side.pid) !== true) {
-    const rec = readPidFile(path.join(profileDir, RECORD_NAME), "claim record", noRelay);
-    if (rec && pidAlive(rec.pid) === true) side = { pid: rec.pid, ctlSocket: ctlSocket.ctlSocketPath(cacheRoot, rec.pid) };
-  }
+  const sideLive = !!side && pidAlive(side.pid) === true;
+  let rec = null;
+  try { rec = readPidFile(path.join(profileDir, RECORD_NAME), "claim record", noRelay); } catch (e) { if (!sideLive) throw e; }
+  // The claim record names the relay that holds the profile now: a sidecar naming
+  // another live pid is a killed relay's whose pid was reused.
+  if (rec && pidAlive(rec.pid) === true && (!sideLive || side.pid !== rec.pid)) side = { pid: rec.pid, ctlSocket: ctlSocket.ctlSocketPath(cacheRoot, rec.pid) };
   if (!side) throw noRelay("no status sidecar or claim record: no session holds it, or it has ended");
   if (pidAlive(side.pid) !== true) throw noRelay(`relay pid ${side.pid} is not running`);
   if (!side.ctlSocket) {
