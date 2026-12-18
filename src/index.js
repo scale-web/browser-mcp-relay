@@ -35,7 +35,8 @@ const { RelayServer } = require("./relay-server.js");
 const {
   launchBrave, attachBrave, closeBrave, closeBraveHard, testLaunchRequested, assertTestLaunchAllowed,
 } = require("./cdp-bridge.js");
-const { UNREACHABLE_WS_ENDPOINT } = require("./cdp-identity.js");
+const { UNREACHABLE_WS_ENDPOINT, readDevToolsActivePort, removeDevToolsActivePort } = require("./cdp-identity.js");
+const ctlSocket = require("./ctl-socket.js");
 const profileLock = require("./profile-lock.js");
 const { installMetaGuard, installWatchdog } = require("./meta-guard.js");
 const { StatusSidecar, buildRelayStatus, modeAnnouncement, readSidecar, SIDECAR_NAME } = require("./status-sidecar.js");
@@ -1104,6 +1105,18 @@ async function main() {
   // with a small custom BROWSER_RELAY_IDLE_MINUTES would otherwise get its
   // Brave killed mid-flight).
   let inFlightRequests = 0;
+  // Plan C: until this time (ms) the reaper leaves Brave alone — set by a
+  // control-socket ensure (src/ctl-socket.js) for its 1-10 min hold. Never
+  // moves the idle clock: once the hold ends, the reaper's own rules apply.
+  let ensureHoldUntil = 0;
+  // Fix round 1 (no keep-alive by looping ensure): tool calls seen, and, for
+  // the last ensure hold granted, that count and the Brave it was granted for.
+  // One hold per Brave until a tool call: a later ensure for the same Brave
+  // with no tool call since (the hold still running, or ended and not yet
+  // reaped) gets the port but no new or longer hold.
+  let toolCallSeq = 0;
+  let ensureHoldSeq = -1;
+  let ensureHoldBrave = null;
   // Overlap-window log state (review r1 L2): an overlap hold is logged once per
   // reason, and a failed lsof once, per idle period — activity starts a new one.
   let lastOverlapHold = null;
@@ -1184,6 +1197,27 @@ async function main() {
     const b = bridge;
     forgetBrave(b);
     await closeBraveHard(b);
+    removeClosedBravesPortFile(b);
+  }
+
+  /**
+   * Plan C (2026-12-18): Chromium never deletes <profile>/DevToolsActivePort,
+   * so after a reap a script reading it dials a dead port, or one another
+   * process has since taken. Delete it once the reap's close has returned —
+   * only when it still names THIS Brave (its port and browser uuid are the
+   * closed handle's ws endpoint): a Brave launched on the dir since then
+   * wrote its own, which stays. A legacy fixed-port Brave has none.
+   */
+  function removeClosedBravesPortFile(b) {
+    try {
+      const f = readDevToolsActivePort(dir);
+      if (f && b.wsEndpoint === `ws://127.0.0.1:${f.port}${f.browserPath}`) {
+        removeDevToolsActivePort(dir);
+        process.stderr.write(`[mcp-relay] idle reaper: removed DevToolsActivePort of the closed Brave (port ${f.port})\n`);
+      }
+    } catch (e) {
+      process.stderr.write(`[mcp-relay] idle reaper: could not remove DevToolsActivePort: ${e.message}\n`);
+    }
   }
 
   const idleMinutesRaw = RELAY_ENV.BROWSER_RELAY_IDLE_MINUTES;
@@ -1262,6 +1296,7 @@ async function main() {
     const tick = setInterval(async () => {
       if (reapCheckRunning) return;
       if (inFlightRequests > 0) return;
+      if (Date.now() < ensureHoldUntil) return;
       if (Date.now() - lastActivityAt < (overlapMs || idleMs)) return;
       if (!bridge && !upstreamChild) return;
       reapCheckRunning = true;
@@ -1279,8 +1314,9 @@ async function main() {
       } finally {
         reapCheckRunning = false;
       }
-      // A call may have started or finished while lsof ran.
+      // A call (or an ensure) may have started or finished while lsof ran.
       if (inFlightRequests > 0) return;
+      if (Date.now() < ensureHoldUntil) return;
       if (Date.now() - lastActivityAt < (overlap ? overlapMs : idleMs)) return;
       if (!bridge && !upstreamChild) return;
       if (overlap && !bridge) return;
@@ -1413,6 +1449,80 @@ async function main() {
     process.stderr.write(`[mcp-relay] registered ${registered.length} own-tools: ${registered.map(t => t.name).join(", ")}\n`);
   }
 
+  // 4a. Control socket (plan C, src/ctl-socket.js): a local script asks THIS
+  // relay to start its Brave now and gets the CDP port. The default relay
+  // only; the plain-flags relay refuses (startCtlSocket throws) and says so in
+  // its sidecar. A failure to open it is logged and changes nothing else.
+  let ownDirReal = dir;
+  try { ownDirReal = fs.realpathSync(dir); } catch { /* keep as claimed */ }
+  /**
+   * One `ensure`: the same ensureBrave() a tool call runs (attach-first, clone
+   * refresh, version check, guards, sidecar), counted as an in-flight call
+   * while it runs, then the same secret-on-page lock probe a tool call gets
+   * (locked or unprobeable → refused: someone may be signing in). On success
+   * the reaper is held off for holdMinutes — a bounded hold, never the idle
+   * clock — and the port is returned. One hold per Brave until a tool call:
+   * an ensure that arrives after an earlier ensure's hold was granted for the
+   * same Brave, with no tool call since, gets the port but does NOT extend
+   * (or renew) the hold — a caller looping on ensure cannot turn it into a
+   * keep-alive. A tool call, or a Brave this ensure launched, re-arms it. One
+   * reap-events.log line per ensure.
+   */
+  async function ctlEnsure({ dir: want, holdMinutes }) {
+    let launched = false;
+    let reason = null;
+    let result = null;
+    let holdGranted = null;
+    inFlightRequests++;
+    try {
+      if (relayShuttingDown) { reason = "shutting-down"; throw new Error("relay shutting down"); }
+      if (want !== ownDirReal) { reason = "wrong-dir"; throw new Error("this relay does not own that profile dir"); }
+      const call = {};
+      let b;
+      try { b = await ensureBrave(call); } catch (e) { reason = "launch-failed"; throw e; }
+      launched = !!call.launchNotice;
+      if (launched) {
+        // Announced even when the lock refuses the ensure below: the Brave is up either way.
+        pushNotice(`[browser-mcp-relay] Brave was LAUNCHED outside a tool call by a local script (the relay's control socket, scripts/relay-ensure.js; pid ${sidecar.data.bravePid || "unknown"}, profile "${project}"). A relay_status read before this is out of date.`);
+      }
+      let st;
+      try { st = await policy.lock.probe(); } catch { st = { locked: true, reason: "the lock probe failed — fail closed" }; }
+      if (st.locked) { reason = "locked"; throw new Error(`refused: the secret-on-page lock is on (${st.reason}); someone may be signing in — try again later`); }
+      if (bridge !== b || !b.port) { reason = "brave-gone"; throw new Error("Brave went away during the ensure; try again"); }
+      if (ensureHoldSeq === toolCallSeq && ensureHoldBrave === b) {
+        holdGranted = false;
+      } else {
+        ensureHoldUntil = Math.max(ensureHoldUntil, Date.now() + ctlSocket.holdMs(holdMinutes));
+        ensureHoldSeq = toolCallSeq;
+        ensureHoldBrave = b;
+        holdGranted = true;
+      }
+      result = b.port;
+      return result;
+    } finally {
+      inFlightRequests--;
+      reapLog.write("ctl-ensure", { ok: result !== null, launched, holdMinutes, ...(holdGranted !== null ? { holdGranted } : {}), ...(reason ? { reason } : {}) });
+      const held = holdGranted ? `reaper held ${holdMinutes} min` : "no new hold: an earlier ensure already held this Brave and no tool call since";
+      process.stderr.write(`[mcp-relay] control socket ensure: ${result !== null ? `ok (port ${result}${launched ? ", launched" : ""}, ${held})` : `refused (${reason || "error"})`}\n`);
+    }
+  }
+  let ctl = null;
+  try {
+    ctl = await ctlSocket.startCtlSocket({
+      cacheRoot,
+      plain,
+      onEnsure: ctlEnsure,
+      log: (m) => process.stderr.write(`[mcp-relay] ${m}\n`),
+    });
+    // Staged, not written: the sidecar file must not appear before this
+    // relay's first real write trigger (status-sidecar.js stage()).
+    sidecar.stage({ ctlSocket: ctl.path, ctlRefused: null });
+    process.stderr.write(`[mcp-relay] control socket at ${ctl.path} (ensure only; scripts/relay-ensure.js)\n`);
+  } catch (e) {
+    sidecar.stage({ ctlSocket: null, ctlRefused: e.message });
+    if (!plain) process.stderr.write(`[mcp-relay] control socket not opened: ${e.message}\n`);
+  }
+
   // 4b. Optional in-process Inspector. When BROWSER_RELAY_INSPECTOR_PORT is
   // set on the relay process, we boot the Inspector in this same Node
   // process and wire its WebSocket to the relay's trafficEmitter — so the
@@ -1465,6 +1575,7 @@ async function main() {
   server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
     bumpActivity();
     endReapHold("mcp-call");
+    toolCallSeq++;
     sidecar.update({ lastToolCallAt: new Date().toISOString() });
     inFlightRequests++;
     try { return await relay.handleToolsCall(req.params, extra); } finally { inFlightRequests--; bumpActivity(); }
@@ -1530,6 +1641,7 @@ async function main() {
    *  Clone / temp profile: rm -rf the dir while still holding the fd, then
    *  close it (pool-shared ownedDirCleanup). */
   function releaseClaim() {
+    if (ctl) { try { ctl.close(); } catch { /* best-effort */ } }
     try { sidecar.remove(); } catch {}
     try { releasePool(); } catch {}
     if (claim.cleanup) { try { claim.cleanup(); } catch { /* GC will get it */ } }

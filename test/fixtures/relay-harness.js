@@ -335,6 +335,45 @@ if (lsofBin) {
   });
 }
 
+// $HARNESS_DIR/ctl-minute-ms = N: a control-socket ensure's holdMinutes are
+// N ms each instead of a minute (re-read on every ensure). The socket itself,
+// its request checks and the relay's ensure path stay real.
+{
+  const realCtl = require(path.join(SRC, "ctl-socket.js"));
+  stubModule(path.join(SRC, "ctl-socket.js"), {
+    ...realCtl,
+    holdMs: (m) => {
+      let ms = null;
+      try { ms = Number(fs.readFileSync(path.join(dir, "ctl-minute-ms"), "utf8")); } catch { /* a real minute */ }
+      return ms > 0 ? m * ms : realCtl.holdMs(m);
+    },
+  });
+}
+
+// The default relay's secret-on-page lock (src/default-lock.js), re-read on
+// every probe: $HARNESS_DIR/force-locked → the probe reports locked (reason
+// "harness: forced"); $HARNESS_DIR/lock-delay-ms = N → each probe takes N ms
+// longer (logs "HARNESS lock-probe-started"). Neither file: the real probe.
+// The policy's own use of the probe (before / after a tool call) sees the same.
+{
+  const realDefaultLock = require(path.join(SRC, "default-lock.js"));
+  stubModule(path.join(SRC, "default-lock.js"), {
+    ...realDefaultLock,
+    createDefaultLockPolicy: (o) => {
+      const p = realDefaultLock.createDefaultLockPolicy(o);
+      const realProbe = p.lock.probe;
+      p.lock.probe = async (...args) => {
+        let ms = 0;
+        try { ms = Number(fs.readFileSync(path.join(dir, "lock-delay-ms"), "utf8")); } catch { /* no delay */ }
+        if (ms > 0) { log("lock-probe-started"); await new Promise((r) => setTimeout(r, ms)); }
+        if (fs.existsSync(path.join(dir, "force-locked"))) return { locked: true, reason: "harness: forced" };
+        return realProbe(...args);
+      };
+      return p;
+    },
+  });
+}
+
 function killCurrentBrave() {
   const h = current;
   fs.writeFileSync(path.join(dir, "brave-alive"), "dead");
