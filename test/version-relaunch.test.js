@@ -376,3 +376,100 @@ test("backoff: an attached Brave that ignored the close is re-attached, but not 
     await r.stop();
   }
 });
+
+const attachable = (pid, port, n) => JSON.stringify({ pid, port, wsEndpoint: `ws://127.0.0.1:${port}/devtools/browser/attach-${n}` });
+
+test("backoff is per pid: stuck on one attached Brave, a different out-of-date attached Brave is still closed and waited on", T, async () => {
+  const a = standIn();
+  const b = standIn();
+  const r = await startRelay({ idleMinutes: "0", files: { "exit-wait-ms": "600", attachable: attachable(a.pid, 10045, 6) } });
+  try {
+    await go(r);
+    setVersions(r, { installed: "2.0.0", running: { "brave-1": "1.0.0", "brave-2": "1.0.0" } });
+    const e1 = await go(r).then(() => null, (e) => e);
+    assert.ok(e1 && new RegExp(`pid ${a.pid}, one it attached to\\) to close, but it had not exited`).test(e1.message), String(e1));
+    fs.writeFileSync(path.join(r.dir, "attachable"), attachable(b.pid, 10046, 7));
+    await go(r); // the handle was forgotten: attaches to B
+    assert.deepStrictEqual(launches(r.dir), ["brave-1 port=10045 attached=true", "brave-2 port=10046 attached=true"]);
+    const e2 = await go(r).then(() => null, (e) => e);
+    assert.ok(e2 && new RegExp(`pid ${b.pid}, one it attached to\\) to close, but it had not exited`).test(e2.message), String(e2));
+    assert.strictEqual(r.count(/HARNESS brave-closed brave-2 hard/g), 1, "B is closed although A is in its backoff");
+    assert.strictEqual(r.count(new RegExp(`HARNESS exit-wait ${b.pid} false`, "g")), 1, "and waited on");
+    assert.ok(isAlive(a.pid) && isAlive(b.pid), "neither was signalled");
+  } finally {
+    await stopStandIn(a);
+    await stopStandIn(b);
+    await r.stop();
+  }
+});
+
+test("backoff expires: once the window is over, the same Brave is closed and waited on again", T, async () => {
+  const old = standIn();
+  const windowMs = 3000;
+  const r = await startRelay({ idleMinutes: "0", files: { "exit-wait-ms": "300", "stuck-backoff-ms": String(windowMs), attachable: attachable(old.pid, 10047, 8) } });
+  try {
+    await go(r);
+    setVersions(r, { installed: "2.0.0", running: { "brave-1": "1.0.0", "brave-2": "1.0.0", "brave-3": "1.0.0" } });
+    const e1 = await go(r).then(() => null, (e) => e);
+    assert.ok(e1 && /had not exited/.test(e1.message), String(e1));
+    await go(r); // re-attaches to the same Brave
+    const held = await go(r);
+    assert.strictEqual(held.res.isError, undefined, held.text);
+    assert.ok(held.notices.some((t) => /did not close when the relay last asked it to/.test(t)), held.notices.join("\n"));
+    assert.strictEqual(r.count(/HARNESS brave-closed/g), 1, "inside the window: not closed again");
+    await new Promise((res) => setTimeout(res, windowMs + 200));
+    const e2 = await go(r).then(() => null, (e) => e);
+    assert.ok(e2 && new RegExp(`pid ${old.pid}, one it attached to\\) to close, but it had not exited`).test(e2.message), String(e2));
+    assert.strictEqual(r.count(/HARNESS brave-closed brave-2 hard/g), 1, "after the window: closed again");
+    assert.strictEqual(r.count(new RegExp(`HARNESS exit-wait ${old.pid} false`, "g")), 2, "and waited on again");
+    assert.ok(isAlive(old.pid), "never signalled");
+  } finally {
+    await stopStandIn(old);
+    await r.stop();
+  }
+});
+
+test("backoff after a CLOSE that hit the 8 s cap (known pid): the re-attached Brave is not closed again; the call carries a notice", { timeout: 40000 }, async () => {
+  const old = standIn();
+  const r = await startRelay({ idleMinutes: "0", files: { "exit-wait-ms": "600", attachable: attachable(old.pid, 10048, 9) } });
+  try {
+    await go(r);
+    setVersions(r, { installed: "2.0.0", running: { "brave-1": "1.0.0", "brave-2": "1.0.0" } });
+    fs.writeFileSync(path.join(r.dir, "close-hard-hang"), "");
+    const e1 = await go(r).then(() => null, (e) => e);
+    assert.ok(e1 && new RegExp(`asked its old Brave \\(pid ${old.pid}\\) to close, but the close had not finished after 8 s`).test(e1.message), String(e1));
+    fs.rmSync(path.join(r.dir, "close-hard-hang"));
+    await go(r); // re-attaches to the same Brave
+    const res = await go(r);
+    assert.strictEqual(res.res.isError, undefined, res.text);
+    assert.strictEqual(r.count(/HARNESS brave-closed/g), 1, "not closed again");
+    assert.strictEqual(r.count(/HARNESS exit-wait/g), 0, "not waited on");
+    assert.ok(res.notices.some((t) => new RegExp(`Not relaunched now: this Brave \\(pid ${old.pid}\\) did not close when the relay last asked it to`).test(t)), res.notices.join("\n"));
+  } finally {
+    await stopStandIn(old);
+    await r.stop();
+  }
+});
+
+test("shutdown waits (bounded) for a version relaunch still waiting on its old Brave before it releases the claim", T, async () => {
+  const old = standIn();
+  const r = await startRelay({ idleMinutes: "0", files: { "exit-wait-ms": "1500", attachable: attachable(old.pid, 10049, 10) } });
+  try {
+    await go(r);
+    setVersions(r, { installed: "2.0.0", running: { "brave-1": "1.0.0" } });
+    fs.rmSync(path.join(r.dir, "attachable"));
+    const pending = go(r).then(() => null, (e) => e);
+    await waitFor(() => r.count(/HARNESS brave-closed brave-1 hard/g) === 1, 5000, "the hard close");
+    await r.stop(); // stdin end: shutdownAsync
+    await pending;
+    const s = r.stderr();
+    const waited = s.indexOf(`HARNESS exit-wait ${old.pid} false`);
+    const released = s.indexOf("HARNESS pool-released");
+    assert.ok(waited >= 0, "the relaunch's wait finished before the relay exited");
+    assert.ok(released > waited, "the claim was released only after it");
+    assert.ok(isAlive(old.pid), "never signalled");
+  } finally {
+    await stopStandIn(old);
+    await r.stop();
+  }
+});

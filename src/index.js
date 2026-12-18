@@ -39,7 +39,7 @@ const { UNREACHABLE_WS_ENDPOINT } = require("./cdp-identity.js");
 const profileLock = require("./profile-lock.js");
 const { installMetaGuard, installWatchdog } = require("./meta-guard.js");
 const { StatusSidecar, buildRelayStatus, modeAnnouncement, readSidecar, SIDECAR_NAME } = require("./status-sidecar.js");
-const { createVersionCheck, relaunchIfOutdated, waitForPidExit } = require("./brave-version.js");
+const { createVersionCheck, relaunchIfOutdated, waitForPidExit, versionStuckBackoffMs } = require("./brave-version.js");
 const { tools: ownTools } = require("./own-tools/index.js");
 const { reset: resetUpstreamSync } = require("./own-tools/_upstream-sync.js");
 const { noteLaunchedPages } = require("./own-tools/tabs-new.js");
@@ -75,9 +75,6 @@ const VERSION_CLOSE_WAIT_MS = 10_000;
 // The cap on a hard close of the relay's own Brave, for the idle reaper and
 // the version relaunch alike: a wedged renderer can hang context.close().
 const BRAVE_CLOSE_CAP_MS = 8000;
-// After an old Brave did not close or exit when a version relaunch asked it
-// to, no relaunch is tried again on that same pid for this long.
-const VERSION_STUCK_BACKOFF_MS = 10 * 60_000;
 
 /**
  * V0-1/V0-2: ensure that if any post-launch step throws, the live Brave
@@ -941,7 +938,7 @@ async function main() {
   }
   let versionDeferLogged = null;
   // { pid, at }: the old Brave a version relaunch last asked to close that did
-  // not close or exit in time (backoff: VERSION_STUCK_BACKOFF_MS).
+  // not close or exit in time (backoff: versionStuckBackoffMs(), 10 min).
   let versionStuck = null;
   /**
    * Brave updated itself in place while this relay's Brave ran (2026-12-17,
@@ -965,10 +962,11 @@ async function main() {
       ? "its profile is kept, but this session clone may be re-seeded from its base profile at the launch, which replaces sign-ins made only in the clone"
       : "its profile (logins) is kept";
     // Backoff: this same Brave (we are attached to it again, so it is alive)
-    // ignored a close less than VERSION_STUCK_BACKOFF_MS ago — do not close
-    // and wait on it again every other call.
-    if (versionStuck && pid && versionStuck.pid === pid && Date.now() - versionStuck.at < VERSION_STUCK_BACKOFF_MS) {
-      const mins = Math.ceil((VERSION_STUCK_BACKOFF_MS - (Date.now() - versionStuck.at)) / 60_000);
+    // ignored a close less than the backoff window ago — do not close and
+    // wait on it again every other call.
+    const backoffMs = versionStuckBackoffMs();
+    if (versionStuck && pid && versionStuck.pid === pid && Date.now() - versionStuck.at < backoffMs) {
+      const mins = Math.ceil((backoffMs - (Date.now() - versionStuck.at)) / 60_000);
       pushNotice(`[browser-mcp-relay] ${what}; new tabs may fail to open. Not relaunched now: this Brave (pid ${pid}) did not close when the relay last asked it to; the relay tries again in about ${mins} min, or quit Brave yourself.`);
       return;
     }
@@ -989,7 +987,8 @@ async function main() {
         if (c.status === "timeout") {
           pendingStage = "close";
           versionClosePendingText = `[browser-mcp-relay] ${what}: the relay asked its old Brave (pid ${pid || "unknown"}) to close, `
-            + `but the close had not finished after ${BRAVE_CLOSE_CAP_MS / 1000} s, so no new Brave was launched for this call. Try the call again; the next call checks again.`;
+            + `but the close had not finished after ${BRAVE_CLOSE_CAP_MS / 1000} s, so no new Brave was launched for this call. Try the call again: the next call starts afresh `
+            + `(it re-attaches to the old Brave if that still answers; otherwise a Brave still exiting may be cleaned up before the new one launches).`;
           return false;
         }
         // A launched Brave is gone once closeBraveHard returns (Playwright
@@ -997,13 +996,15 @@ async function main() {
         // Browser.close: launching now could re-attach to the closing Brave or
         // have the pre-launch reap signal it mid-shutdown. Wait for it to exit
         // (existence checks only, never a signal); if it does not, launch
-        // nothing this call — the next call checks again.
+        // nothing this call — the next call starts afresh (attach-first, then
+        // the pre-launch reap, which may clean up a Brave still exiting).
         if (!b.attached) return true;
         const gone = await waitForPidExit(pid, { timeoutMs: VERSION_CLOSE_WAIT_MS });
         if (!gone) {
           pendingStage = "exit";
           versionClosePendingText = `[browser-mcp-relay] ${what}: the relay asked its old Brave (pid ${pid || "unknown"}, one it attached to) to close, `
-            + `but it had not exited after ${VERSION_CLOSE_WAIT_MS / 1000} s, so no new Brave was launched for this call. Try the call again; the next call checks again.`;
+            + `but it had not exited after ${VERSION_CLOSE_WAIT_MS / 1000} s, so no new Brave was launched for this call. Try the call again: the next call starts afresh `
+            + `(it re-attaches to the old Brave if that still answers; otherwise a Brave still exiting may be cleaned up before the new one launches).`;
         }
         return gone;
       })().finally(() => { versionRelaunchPromise = null; })),
@@ -1578,6 +1579,9 @@ async function main() {
         if (b.signinGuard) { try { b.signinGuard.close(); } catch {} }
       }
       if (inspectorHandle) tasks.push(withTimeout(inspectorHandle.close(), 3000, "inspector"));
+      // A version relaunch still closing (or waiting on) the old Brave finishes
+      // first, bounded, so a clone dir is not released under it.
+      if (versionRelaunchPromise) tasks.push(withTimeout(versionRelaunchPromise, BRAVE_CLOSE_CAP_MS + VERSION_CLOSE_WAIT_MS, "version relaunch"));
       const results = await Promise.all(tasks);
       for (const r of results) {
         if (r.status === "timeout") {

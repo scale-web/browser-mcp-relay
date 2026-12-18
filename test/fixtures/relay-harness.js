@@ -300,6 +300,8 @@ if (lsofBin) {
 // $HARNESS_DIR/exit-wait-ms = N: the relaunch's wait for an attached Brave's
 // pid to exit is N ms instead of 10 s (the real, signal-free wait otherwise);
 // each wait logs "HARNESS exit-wait <pid> <gone>".
+// $HARNESS_DIR/stuck-backoff-ms = N: the version relaunch's backoff on a pid
+// that ignored a close is N ms instead of 10 min (re-read on every check).
 {
   const realVersion = require(path.join(SRC, "brave-version.js"));
   const file = path.join(dir, "brave-versions");
@@ -311,6 +313,11 @@ if (lsofBin) {
       const gone = await realVersion.waitForPidExit(pid, { ...o, ...(ms > 0 ? { timeoutMs: ms } : {}) });
       log(`exit-wait ${pid} ${gone}`);
       return gone;
+    },
+    versionStuckBackoffMs: () => {
+      let ms = null;
+      try { ms = Number(fs.readFileSync(path.join(dir, "stuck-backoff-ms"), "utf8")); } catch { /* real window */ }
+      return ms > 0 ? ms : realVersion.versionStuckBackoffMs();
     },
     createVersionCheck: (o) => {
       const real = realVersion.createVersionCheck(o);

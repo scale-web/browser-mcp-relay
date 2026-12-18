@@ -161,4 +161,10 @@ async function waitForPidExit(pid, { timeoutMs = 10_000, intervalMs = 100, _prob
   }
 }
 
-module.exports = { appRootFor, readInstalledVersion, readRunningVersion, createVersionCheck, relaunchIfOutdated, waitForPidExit };
+// After an old Brave did not close or exit when a version relaunch asked it
+// to, index.js tries no relaunch on that same pid for this long. A function so
+// the isolated test harness can shorten it ($HARNESS_DIR/stuck-backoff-ms).
+const VERSION_STUCK_BACKOFF_MS = 10 * 60_000;
+function versionStuckBackoffMs() { return VERSION_STUCK_BACKOFF_MS; }
+
+module.exports = { appRootFor, readInstalledVersion, readRunningVersion, createVersionCheck, relaunchIfOutdated, waitForPidExit, versionStuckBackoffMs };
