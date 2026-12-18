@@ -17,22 +17,27 @@
 //   1  the relay refused or failed (the reason on stderr): plain-flags relay,
 //      the secret-on-page lock is on, the launch failed, …
 //   2  usage
-//   3  no live relay session owns that profile (open the session, or call a
-//      browser tool in it) — nothing was launched. A relay names its socket in
-//      its status sidecar, which it writes only from its first tool call (or
-//      Brave launch) on, so a session that has made no tool call yet is exit 3
-//      too: any tool call (relay_status launches no Brave) fixes that.
+//   3  no live relay session owns that profile (open the session) — nothing
+//      was launched. The relay is found from the profile's status sidecar, or,
+//      before the session's first tool call (no sidecar yet), from the claim
+//      record the relay writes at start (.mcp-wrapper-lock).
 //   4  --project matched more than one live session: pass --profile
 //
 // --hold-minutes (1-10, default 5): the idle reaper leaves this Brave alone for
 // that long after the ensure. Not a keep-alive: while the script holds a CDP
 // connection the reaper's own CDP-client check keeps the Brave; after that its
 // usual idle rules apply.
+//
+// Only the first ensure for a Brave since it started or since the last tool
+// call gets a hold; any other gets the port with no grace period, so an idle
+// reap can close the Brave before the caller connects. If connecting to the
+// returned port fails, run relay-ensure once more (a fresh launch gets a hold).
 
 const fs = require("node:fs");
 const net = require("node:net");
 const path = require("node:path");
 const { SIDECAR_NAME } = require("../src/status-sidecar.js");
+const { RECORD_NAME } = require("../src/profile-lock.js");
 const ctlSocket = require("../src/ctl-socket.js");
 
 const EXIT = { OK: 0, FAILED: 1, USAGE: 2, NO_RELAY: 3, AMBIGUOUS: 4 };
@@ -79,22 +84,24 @@ function pidAlive(pid) {
 }
 
 /**
- * The live relay owning `profileDir`, from its status sidecar — or an
- * EnsureError. Requires: the sidecar is a regular file of ours (not a
- * symlink), its pid is alive, and its ctlSocket is exactly
+ * The live relay owning `profileDir`, from its status sidecar or else its
+ * claim record — or an EnsureError. Requires: that file is a regular file of
+ * ours (not a symlink), its pid is alive, and the socket is exactly
  * <cacheRoot>/ctl/<pid>.sock, a socket of ours in a 0700 folder of ours.
  */
 function relayFor(profileDir, cacheRoot) {
-  const noRelay = (why) => new EnsureError(EXIT.NO_RELAY, `no live relay session owns ${profileDir} (${why}); open that session or call a browser tool in it — nothing was launched`);
-  const sidecarPath = path.join(profileDir, SIDECAR_NAME);
-  let st;
+  const noRelay = (why) => new EnsureError(EXIT.NO_RELAY, `no live relay session owns ${profileDir} (${why}); open that session — nothing was launched`);
   // A relay writes its sidecar only from its first tool call or Brave launch
   // on (never at start: /next reads one as "this session used the relay").
-  try { st = fs.lstatSync(sidecarPath); } catch { throw noRelay("no status sidecar: no session has called a browser tool on it yet, or it has ended"); }
-  if (!st.isFile() || !uidOk(st)) throw noRelay("its status sidecar is not a regular file of yours");
-  let side;
-  try { side = JSON.parse(fs.readFileSync(sidecarPath, "utf8")); } catch { throw noRelay("unreadable status sidecar"); }
-  if (!side || typeof side !== "object" || !Number.isInteger(side.pid) || side.pid < 2) throw noRelay("no relay pid in its status sidecar");
+  // Before that, or when the sidecar is a killed relay's, the claim record it
+  // writes at start (profile-lock.js) names its pid; its socket can then only
+  // be <cacheRoot>/ctl/<pid>.sock, checked below like a sidecar's.
+  let side = readPidFile(path.join(profileDir, SIDECAR_NAME), "status sidecar", noRelay);
+  if (!side || pidAlive(side.pid) !== true) {
+    const rec = readPidFile(path.join(profileDir, RECORD_NAME), "claim record", noRelay);
+    if (rec && pidAlive(rec.pid) === true) side = { pid: rec.pid, ctlSocket: ctlSocket.ctlSocketPath(cacheRoot, rec.pid) };
+  }
+  if (!side) throw noRelay("no status sidecar or claim record: no session holds it, or it has ended");
   if (pidAlive(side.pid) !== true) throw noRelay(`relay pid ${side.pid} is not running`);
   if (!side.ctlSocket) {
     if (side.ctlRefused) throw new EnsureError(EXIT.FAILED, `the relay (pid ${side.pid}) has no control socket: ${side.ctlRefused}`);
@@ -109,6 +116,17 @@ function relayFor(profileDir, cacheRoot) {
   try { sst = fs.lstatSync(want); } catch { throw noRelay("its control socket is gone"); }
   if (!sst.isSocket() || !uidOk(sst)) throw noRelay("its control socket is not a socket of yours");
   return { pid: side.pid, socket: want, dir: profileDir };
+}
+
+/** `file`'s JSON when it is a regular file of ours naming a pid; null when absent. */
+function readPidFile(file, what, noRelay) {
+  let st;
+  try { st = fs.lstatSync(file); } catch { return null; }
+  if (!st.isFile() || !uidOk(st)) throw noRelay(`its ${what} is not a regular file of yours`);
+  let o;
+  try { o = JSON.parse(fs.readFileSync(file, "utf8")); } catch { throw noRelay(`unreadable ${what}`); }
+  if (!o || typeof o !== "object" || !Number.isInteger(o.pid) || o.pid < 2) throw noRelay(`no relay pid in its ${what}`);
+  return o;
 }
 
 /** Live relays for project `slug`: its base profile and its session clones (default relay roots). */
@@ -129,7 +147,7 @@ function findProjectRelays(slug, cacheRoot) {
   if (live.length === 1) return live[0];
   if (live.length > 1) throw new EnsureError(EXIT.AMBIGUOUS, `${live.length} live sessions for project "${slug}" — pass --profile with one of:\n${live.map((r) => `  ${r.dir}`).join("\n")}`);
   if (refusals.length) throw refusals[0];
-  throw new EnsureError(EXIT.NO_RELAY, `no live relay session for project "${slug}" under ${cacheRoot} — open that session or call a browser tool in it; nothing was launched`);
+  throw new EnsureError(EXIT.NO_RELAY, `no live relay session for project "${slug}" under ${cacheRoot} — open that session; nothing was launched`);
 }
 
 function realDir(d) {

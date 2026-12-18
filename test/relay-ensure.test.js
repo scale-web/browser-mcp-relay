@@ -31,7 +31,7 @@ async function tool(r, name, args = {}) {
 const go = (r) => tool(r, "navigation_go-to", { url: "about:blank" });
 // relay_status: a tool call that launches no Brave. The relay writes its status
 // sidecar (which names the socket) only from its first real write on — a tool
-// call, a Brave launch — so a client can find the socket only after one.
+// call, a Brave launch; before that the client finds it from the claim record.
 const status = (r) => tool(r, "relay_status");
 const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
 const sidecarFile = (profileDir) => path.join(profileDir, ".mcp-relay-status.json");
@@ -56,7 +56,7 @@ async function endRelay(r) {
   await exited;
 }
 
-test("before any tool call the relay writes NO status sidecar (initialize + tools/list, sidecar ticks included); the client exits 3 and says to call a browser tool; after one, the sidecar names the socket", T, async () => {
+test("before any tool call the relay writes NO status sidecar (initialize + tools/list, sidecar ticks included); the client finds the relay from its claim record and the ensure launches the Brave; after a tool call, the sidecar names the socket", T, async () => {
   // idleMinutes 1 + reaper-tick-ms 50: every 60 s interval in the relay — the
   // sidecar's own write tick included — fires every 50 ms, so ~30 ticks run.
   const r = await startRelay({ idleMinutes: "1", files: { "reaper-tick-ms": "50" } });
@@ -65,14 +65,17 @@ test("before any tool call the relay writes NO status sidecar (initialize + tool
     await sleep(1500);
     assert.strictEqual(fs.existsSync(sidecarFile(r.profileDir)), false, "no status file before a tool call (~/.claude/commands/next.md reads one as 'this session used the relay')");
     assert.ok(fs.existsSync(path.join(r.dir, "cache", "ctl")), "precondition: the socket is open all the same");
+    // The harness stubs the pool claim, so write the record a real claim
+    // (profile-lock.js claimDir) writes at start: the relay's own pid.
+    fs.writeFileSync(path.join(r.profileDir, ".mcp-wrapper-lock"), JSON.stringify({ v: 2, pid: r.child.pid }));
     const out = await ensureVia(r);
-    assert.strictEqual(out.code, 3, out.stderr);
-    assert.match(out.stderr, /no status sidecar.*call a browser tool in it.*nothing was launched/);
-    assert.strictEqual(launches(r.dir).length, 0);
+    assert.strictEqual(out.code, 0, out.stderr);
+    assert.strictEqual(out.stdout, "10032\n");
+    assert.deepStrictEqual(launches(r.dir), ["brave-1 port=10032 attached=false"]);
     await status(r);
     const side = sidecarOf(r.profileDir);
     assert.ok(side.ctlSocket && side.ctlSocket.endsWith(`${side.pid}.sock`), "the first real write carries the staged socket path");
-    assert.strictEqual(launches(r.dir).length, 0, "relay_status launched nothing");
+    assert.strictEqual(launches(r.dir).length, 1, "relay_status launched nothing more");
   } finally {
     await r.stop();
   }
@@ -328,23 +331,59 @@ test("client --project: one live session → that profile; two → exit 4 naming
   }
 });
 
-test("a caller looping on ensure cannot keep the Brave: no ensure extends or renews another's hold until a tool call; the Brave is reaped once the first hold ends", T, async () => {
+test("client: no sidecar, or a dead relay's sidecar → the claim record's live pid names the socket; a dead record pid too → exit 3", T, async () => {
+  const { relayFor } = require("../scripts/relay-ensure.js");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "re-"));
+  const cache = fs.realpathSync(root);
+  const prof = path.join(cache, "profiles", "acme");
+  const side = path.join(prof, ".mcp-relay-status.json");
+  const rec = path.join(prof, ".mcp-wrapper-lock");
+  let h = null;
+  try {
+    // A pid that has exited: a child of ours, waited for.
+    const dead = await new Promise((res) => { const c = spawn(process.execPath, ["-e", ""]); c.on("exit", () => res(c.pid)); });
+    fs.mkdirSync(prof, { recursive: true });
+    h = await ctl.startCtlSocket({ cacheRoot: cache, plain: false, onEnsure: async () => 1 });
+    fs.writeFileSync(rec, JSON.stringify({ v: 2, pid: process.pid }));
+    assert.deepStrictEqual(relayFor(prof, cache), { pid: process.pid, socket: ctl.ctlSocketPath(cache, process.pid), dir: prof }, "no sidecar");
+    fs.writeFileSync(side, JSON.stringify({ pid: dead, ctlSocket: ctl.ctlSocketPath(cache, dead) }));
+    assert.strictEqual(relayFor(prof, cache).pid, process.pid, "a killed relay's sidecar");
+    fs.writeFileSync(rec, JSON.stringify({ v: 2, pid: dead }));
+    assert.throws(() => relayFor(prof, cache), (e) => e.code === 3 && /relay pid \d+ is not running/.test(e.message));
+    fs.rmSync(side);
+    fs.rmSync(rec);
+    assert.throws(() => relayFor(prof, cache), (e) => e.code === 3 && /no status sidecar or claim record/.test(e.message));
+  } finally {
+    if (h) h.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a caller looping on ensure cannot hold one Brave past its one hold: no ensure extends or renews another's hold until a tool call; the Brave is reaped once the first hold ends", T, async () => {
   // 0.6 s idle window, 50 ms ticks, a 1.5 s hold; an ensure every ~300 ms for 4 s.
   const r = await startRelay({ idleMinutes: "0.01", files: { "reaper-tick-ms": "50", "ctl-minute-ms": "1500" } });
   try {
     await status(r);
     await sleep(700);
     const t0 = Date.now();
-    let reapedAfter = null;
-    const reaped = waitFor(() => r.count(/HARNESS brave-closed brave-1 hard/g) === 1, 8000, "brave-1 reaped while the loop runs")
-      .then(() => { reapedAfter = Date.now() - t0; });
+    const reaped = waitFor(() => r.count(/HARNESS brave-closed brave-1 hard/g) === 1, 8000, "brave-1 reaped while the loop runs");
     while (Date.now() - t0 < 4000) {
       const out = await ensureVia(r, "--hold-minutes", "1");
       assert.strictEqual(out.code, 0, out.stderr);
       await sleep(300);
     }
     await reaped;
-    assert.ok(reapedAfter >= 1400 && reapedAfter < 2600, `reaped ${reapedAfter} ms after the first ensure: once its 1.5 s hold ended, not later`);
+    // Timed from the relay's own log lines (not this process's clock, which
+    // client start-up under load skews): the hold is honoured, and an ensure
+    // that came within 1.5 s before the reap — so would have held past it,
+    // had it renewed or extended the hold — did not.
+    const lines = reapEvents(r);
+    const t = (e) => Date.parse(e.ts);
+    const reapTs = t(lines.find((e) => e.event === "reaped"));
+    const before = lines.filter((e) => e.event === "ctl-ensure" && t(e) < reapTs);
+    assert.ok(reapTs - t(before[0]) >= 1400, `reaped ${reapTs - t(before[0])} ms after the first ensure: not before its 1.5 s hold ended`);
+    const last = before[before.length - 1];
+    assert.ok(before.length >= 2 && last.holdGranted === false && reapTs - t(last) < 1500, `an ensure ${reapTs - t(last)} ms before the reap, of ${before.length}, did not hold it`);
     const ev = ensures(r);
     assert.ok(ev.length >= 6, `${ev.length} ensures`);
     assert.deepStrictEqual(ev[0], { ok: true, launched: true, holdMinutes: 1 });
