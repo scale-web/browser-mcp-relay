@@ -356,6 +356,10 @@ test("client: no sidecar, or a dead relay's sidecar → the claim record's live 
     } finally {
       reused.kill();
     }
+    // A damaged claim record never breaks a working sidecar.
+    fs.writeFileSync(side, JSON.stringify({ pid: process.pid, ctlSocket: ctl.ctlSocketPath(cache, process.pid) }));
+    fs.writeFileSync(rec, "{ not json");
+    assert.strictEqual(relayFor(prof, cache).pid, process.pid, "a damaged claim record beside a working sidecar");
     fs.writeFileSync(side, JSON.stringify({ pid: dead, ctlSocket: ctl.ctlSocketPath(cache, dead) }));
     fs.writeFileSync(rec, JSON.stringify({ v: 2, pid: dead }));
     assert.throws(() => relayFor(prof, cache), (e) => e.code === 3 && /relay pid \d+ is not running/.test(e.message));
