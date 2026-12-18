@@ -7,6 +7,12 @@ const assert = require("node:assert");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const mkTmp = require("./helpers/tmp-dirs.js").tmpDirs(test.after); // temp folders made here, removed when the file is done
+// A relay made here with no screenshotDir uses the policy's per-process default
+// (src/plainflags-policy.js); remove it when done if this file created it.
+const DEFAULT_SHOTS = path.join(os.tmpdir(), `browser-mcp-relay-plainflags-shots-${process.pid}`);
+const defaultShotsBefore = fs.existsSync(DEFAULT_SHOTS);
+test.after(() => { if (!defaultShotsBefore) fs.rmSync(DEFAULT_SHOTS, { recursive: true, force: true }); });
 
 const { RelayServer } = require("../src/relay-server.js");
 const { createPlainflagsPolicy, selectorProblem, secretFieldProblem, stripItems } = require("../src/plainflags-policy.js");
@@ -83,7 +89,7 @@ function signinFile(accounts) {
 
 const VERIFY_OK = () => ({ ok: true });
 function makeRelay({ listed = [], guard = null, verifyAsk = VERIFY_OK, lockState = { locked: false }, screenshotDir } = {}) {
-  tmp = fs.mkdtempSync(path.join(os.tmpdir(), "relay-pfpolicy-"));
+  tmp = mkTmp("relay-pfpolicy-");
   const p = signinFile(listed);
   const loader = createSigninLoader({ path: p, log: () => {} });
   const signin = createSigninPolicy({ accounts: ACCOUNTS, loader, verifyAsk });
@@ -498,7 +504,7 @@ test("round 1 item 2: a removal whose clear FAILS stays pending — the call is 
 test("round 1 item 2: the change is applied AFTER ensureBrave (which re-arms a dead guard)", async () => {
   const order = [];
   let guard = { alive: () => false, sweep: async () => [], clearAccounts: async () => { order.push("dead-clear"); return []; } };
-  tmp = fs.mkdtempSync(path.join(os.tmpdir(), "relay-pfpolicy-"));
+  tmp = mkTmp("relay-pfpolicy-");
   const p = signinFile([{ name: "fixturebank", askId: "a" }]);
   const signin = createSigninPolicy({ accounts: ACCOUNTS, loader: createSigninLoader({ path: p, log: () => {} }), verifyAsk: VERIFY_OK });
   const policy = createPlainflagsPolicy({ signin, getGuard: () => guard, getUpstream: async () => new FakeUpstream() });
@@ -719,7 +725,7 @@ test("round 4 M5: tabs_list (lock-exempt) returns each URL as origin + path — 
 });
 
 test("round 4 L7: screenshots go to the relay-private dir whatever outputPath was asked; a withheld result deletes its file", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-pfshots-"));
+  const dir = mkTmp("relay-pfshots-");
   const shots = path.join(dir, ".relay-screenshots");
   let locked = false;
   let n = 0;

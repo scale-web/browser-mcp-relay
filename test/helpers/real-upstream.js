@@ -56,15 +56,20 @@ function patchedCopy({ patched = true, pkgDir = null } = {}) {
 /** Spawn upstream (patched unless `patched: false`) on `wsEndpoint`: { client, stderr(), stop() }. */
 function startRealUpstream(wsEndpoint, { patched = true } = {}) {
   const { entry } = patchedCopy({ patched });
+  // The child's own temp dir, removed when it exits: what it leaves behind when
+  // stopped (Playwright's playwright-artifacts-* from connectOverCDP) goes too.
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "relay-bdmcp-tmp-"));
   const child = spawn(process.execPath, [entry, "--cursor-mcp-server"], {
     stdio: ["pipe", "pipe", "pipe"],
     env: {
       ...process.env,
+      TMPDIR: tmp,
       BROWSER_CDP_ENDPOINT_URL: wsEndpoint,
       BROWSER_CDP_OPEN_INSPECT: "false",
       TELEMETRY_ENABLE: "false",
     },
   });
+  child.once("exit", () => { try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* best effort */ } });
   let err = "";
   child.stderr.on("data", (c) => { err += c; });
   const client = new UpstreamClient(child.stdout, child.stdin);

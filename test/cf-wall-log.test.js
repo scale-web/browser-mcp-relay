@@ -7,6 +7,7 @@ const assert = require("node:assert");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const mkTmp = require("./helpers/tmp-dirs.js").tmpDirs(test.after); // temp folders made here, removed when the file is done
 const { execFileSync } = require("node:child_process");
 const log = require("../src/cf-wall-log.js");
 
@@ -18,7 +19,7 @@ test.after(() => {
 });
 
 function tmpLog() {
-  return path.join(fs.mkdtempSync(path.join(os.tmpdir(), "relay-cfwall-")), "CF-WALL Log.md");
+  return path.join(mkTmp("relay-cfwall-"), "CF-WALL Log.md");
 }
 
 const NOW = new Date("2026-10-30T17:04:05.678Z");
@@ -132,7 +133,7 @@ test("r2 #6: a temp-file write that fails half-way leaves no .tmp behind and app
 });
 
 test("r2 #6: a log path that is a dangling symlink is REFUSED — the target is not created headerless", { skip: process.platform === "win32" }, () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-cfwall-"));
+  const dir = mkTmp("relay-cfwall-");
   const p = path.join(dir, "CF-WALL Log.md");
   const target = path.join(dir, "elsewhere.md");
   fs.symlinkSync(target, p);

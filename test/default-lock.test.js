@@ -9,8 +9,8 @@
 const test = require("node:test");
 const assert = require("node:assert");
 const fs = require("node:fs");
-const os = require("node:os");
 const path = require("node:path");
+const mkTmp = require("./helpers/tmp-dirs.js").tmpDirs(test.after); // temp folders made here, removed when the file is done
 const crypto = require("node:crypto");
 const { createLock, createSessionFills, secretProbe, DEFAULT_LOCK_TEXT, LOCK_TEXT, urlShape } = require("../src/plainflags-lock.js");
 const { createDefaultLockPolicy, screenshotFiles, RECOVERY_HINT, RECOVERY_AFTER_MS } = require("../src/default-lock.js");
@@ -216,7 +216,7 @@ test("1c L1: a filled password inside an OPEN shadow root (nested two deep) is f
 // ── the policy through a real RelayServer ───────────────────────────────────
 
 class FakeUpstream {
-  constructor(b) { this.b = b; this.calls = []; this.onCall = null; this.shotDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-dflock-shots-")); this.n = 0; }
+  constructor(b) { this.b = b; this.calls = []; this.onCall = null; this.shotDir = mkTmp("relay-dflock-shots-"); this.n = 0; }
   async request(method, params) {
     if (method === "tools/list") return { tools: ["interaction_fill", "interaction_click", "a11y_take-aria-snapshot", "content_take-screenshot", "navigation_go-to"].map((name) => ({ name, inputSchema: { type: "object" } })) };
     this.calls.push(params);
@@ -430,7 +430,7 @@ test("A77 round 2 (F2): kinds — the rule tags of the FILLED fields only (never
 const { ReapLog } = require("../src/reap-hold.js");
 
 test("A77 round 2 (F2): one episode line per lock and per unlock — exactly {event, reason, kinds, tabs, host} (+ durationMs on unlock); the host only; written 0600 through the relay's rotating log; no typed value, name, id, path or query in the file", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-a77-episodes-"));
+  const dir = mkTmp("relay-a77-episodes-");
   const file = path.join(dir, "default-lock-episodes.log");
   const elog = new ReapLog({ file, slug: "proj-x" });
   const calls = [];
@@ -500,7 +500,7 @@ test("A77 round 2 (F3): while locked, dialog_handle is NOT refused before the ca
 // ── round 3: the slow-probe line, and the three fail-closed / log-only catches ──
 
 test("A77 round 3: a probe over 1000 ms appends ONE slow-probe line of counts {event, ms, tabs, frames, unreadable} (+ ts, slug, pid) — no value, name, URL, host or path; nothing else is written; a fast probe writes nothing; plain-flags never", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-a77-slow-"));
+  const dir = mkTmp("relay-a77-slow-");
   const file = path.join(dir, "default-lock-episodes.log");
   const elog = new ReapLog({ file, slug: "proj-x" });
   let delay = 1100;

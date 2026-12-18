@@ -7,6 +7,7 @@ const assert = require("node:assert");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const mkTmp = require("./helpers/tmp-dirs.js").tmpDirs(test.after); // temp folders made here, removed when the file is done
 const { spawnSync } = require("node:child_process");
 const lock = require("../src/profile-lock.js");
 const pool = require("../src/pool-shared.js");
@@ -16,7 +17,7 @@ const darwin = process.platform === "darwin";
 const ISO = { skip: !isolated() ? SKIP_MSG : (!darwin ? "kernel flock is darwin-only" : false), timeout: 30000 };
 
 function dirIn(prefix) {
-  return isolated() ? homeTmp(prefix) : fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return isolated() ? homeTmp(prefix) : mkTmp(prefix);
 }
 function writeRecord(dir, meta) {
   fs.writeFileSync(path.join(dir, lock.RECORD_NAME), typeof meta === "string" ? meta : JSON.stringify(meta));

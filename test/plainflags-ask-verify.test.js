@@ -7,10 +7,11 @@ const assert = require("node:assert");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const mkTmp = require("./helpers/tmp-dirs.js").tmpDirs(test.after); // temp folders made here, removed when the file is done
 const { createAskVerifier } = require("../src/plainflags-ask-verify.js");
 
 function store(records) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "relay-asks-"));
+  const root = mkTmp("relay-asks-");
   for (const r of records) {
     const [project, short] = r.id.split("/");
     const dir = r._archived ? path.join(root, project, "archive") : path.join(root, project);

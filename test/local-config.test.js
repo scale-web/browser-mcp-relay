@@ -3,11 +3,12 @@ const assert = require("node:assert");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const mkTmp = require("./helpers/tmp-dirs.js").tmpDirs(test.after); // temp folders made here, removed when the file is done
 
 const localConfig = require("../src/local-config.js");
 
 function mkTmpFile(contents) {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "relay-localconfig-"));
+  const tmp = mkTmp("relay-localconfig-");
   const file = path.join(tmp, "local-config.json");
   fs.writeFileSync(file, contents, "utf8");
   return { dir: tmp, file };

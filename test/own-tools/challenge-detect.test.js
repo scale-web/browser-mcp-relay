@@ -6,8 +6,8 @@
 const test = require("node:test");
 const assert = require("node:assert");
 const fs = require("node:fs");
-const os = require("node:os");
 const path = require("node:path");
+const mkTmp = require("../helpers/tmp-dirs.js").tmpDirs(test.after); // temp folders made here, removed when the file is done
 const tool = require("../../src/own-tools/challenge-detect.js");
 const { setActivePage, clearActivePage } = require("../../src/own-tools/_active-page.js");
 const cfWallLog = require("../../src/cf-wall-log.js");
@@ -56,7 +56,7 @@ let tmp;
 let calls;
 
 function setup({ head = HEADS.plain, cname = "", a = "", jar = [], url, pageOpts, now, signin, digByHost } = {}) {
-  tmp = fs.mkdtempSync(path.join(os.tmpdir(), "relay-cfdetect-"));
+  tmp = mkTmp("relay-cfdetect-");
   calls = { curl: [], dig: [], cookies: 0 };
   tool._resetDeps();
   tool._setDeps({
@@ -685,7 +685,7 @@ test("F1 (scan): frames carry id/parentId; a filled form with TWO challenge fram
 });
 
 test("configure(): plain-flags mode → plainflags-try with clickBudget from the shared count; default → switch, budget 0, outcome refused", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-cfdetect-clicks-"));
+  const dir = mkTmp("relay-cfdetect-clicks-");
   const { createClickCounter } = require("../../src/challenge-clicks.js");
   const clicks = createClickCounter({ root: dir });
   setup({ url: "https://www.canva.com/", head: HEADS.interstitial, pageOpts: { top: { title: "Just a moment..." } } });

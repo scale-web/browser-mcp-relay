@@ -7,8 +7,8 @@
 const test = require("node:test");
 const assert = require("node:assert");
 const fs = require("node:fs");
-const os = require("node:os");
 const path = require("node:path");
+const mkTmp = require("./helpers/tmp-dirs.js").tmpDirs(test.after); // temp folders made here, removed when the file is done
 const { WebSocketServer } = require("ws");
 
 const { createSigninPolicy, installSigninGuard, MARKER } = require("../src/plainflags-signin-guard.js");
@@ -21,7 +21,7 @@ const ACCOUNTS = [
 ];
 
 function loaderWith(accounts) {
-  const p = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "relay-pfguard-")), "plainflags-signin.json");
+  const p = path.join(mkTmp("relay-pfguard-"), "plainflags-signin.json");
   const write = (list) => { fs.writeFileSync(p, JSON.stringify({ accounts: list })); const t = Date.now() / 1000 + Math.random(); fs.utimesSync(p, t, t); };
   write(accounts);
   return { loader: createSigninLoader({ path: p, log: () => {} }), write };
