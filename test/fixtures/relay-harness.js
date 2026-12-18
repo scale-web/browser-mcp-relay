@@ -290,11 +290,21 @@ if (lsofBin) {
 // runs (default: the installed one, as for a fresh launch). Each check is
 // logged to $HARNESS_DIR/version-checks. Absent: the real check, which reads
 // nothing for /fake/brave (no .app).
+// $HARNESS_DIR/exit-wait-ms = N: the relaunch's wait for an attached Brave's
+// pid to exit is N ms instead of 10 s (the real, signal-free wait otherwise);
+// each wait logs "HARNESS exit-wait <pid> <gone>".
 {
   const realVersion = require(path.join(SRC, "brave-version.js"));
   const file = path.join(dir, "brave-versions");
   stubModule(path.join(SRC, "brave-version.js"), {
     ...realVersion,
+    waitForPidExit: async (pid, o = {}) => {
+      let ms = null;
+      try { ms = Number(fs.readFileSync(path.join(dir, "exit-wait-ms"), "utf8")); } catch { /* real bound */ }
+      const gone = await realVersion.waitForPidExit(pid, { ...o, ...(ms > 0 ? { timeoutMs: ms } : {}) });
+      log(`exit-wait ${pid} ${gone}`);
+      return gone;
+    },
     createVersionCheck: (o) => {
       const real = realVersion.createVersionCheck(o);
       return {

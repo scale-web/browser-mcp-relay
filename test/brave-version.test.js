@@ -151,15 +151,17 @@ test("check: cheap — installed re-read at most once per ttl; a Brave's running
 
 const MISMATCH = { installed: "2.0.0", running: "1.0.0", mismatch: true, frameworkPresent: false };
 
-function decide({ state = MISMATCH, inFlight = [1], lock = { locked: false } } = {}) {
+function decide({ state = MISMATCH, inFlight = [1], lock = { locked: false }, hold = null, exited } = {}) {
   const seen = { relaunch: 0, probe: 0 };
+  const held = { n: 0 };
   let i = 0;
   return bv.relaunchIfOutdated({
     state,
     inFlight: () => inFlight[Math.min(i++, inFlight.length - 1)],
     probeLock: async () => { seen.probe++; if (lock instanceof Error) throw lock; return lock; },
-    relaunch: async () => { seen.relaunch++; },
-  }).then((r) => ({ ...r, ...seen }));
+    probeHold: async () => { held.n++; if (hold instanceof Error) throw hold; return hold; },
+    relaunch: async () => { seen.relaunch++; return exited; },
+  }).then((r) => (held.n > 1 ? assert.fail("hold probed twice") : { ...r, ...seen, ...(held.n ? { held: held.n } : {}) }));
 }
 
 test("relaunch: mismatch, this call alone, lock off → the relaunch path runs exactly once", async () => {
@@ -167,6 +169,52 @@ test("relaunch: mismatch, this call alone, lock off → the relaunch path runs e
   assert.strictEqual(r.action, "relaunched");
   assert.strictEqual(r.relaunch, 1);
   assert.strictEqual(r.probe, 1, "the lock is probed fresh first");
+  assert.strictEqual(r.held, 1, "and the reaper's holds once");
+});
+
+test("relaunch: never while the idle reaper's holds apply (keep-alive file, a script on the CDP port), or when that check fails", async () => {
+  const held = await decide({ hold: "a script (pid 40001) is driving this Brave over its CDP port" });
+  assert.strictEqual(held.action, "deferred");
+  assert.strictEqual(held.reason, "a script (pid 40001) is driving this Brave over its CDP port");
+  assert.strictEqual(held.relaunch, 0);
+  const failed = await decide({ hold: new Error("lsof hung") });
+  assert.strictEqual(failed.action, "deferred");
+  assert.match(failed.reason, /check for scripts using this Brave failed: lsof hung/);
+  assert.strictEqual(failed.relaunch, 0);
+  const locked = await decide({ lock: { locked: true }, hold: "x" });
+  assert.strictEqual(locked.held, undefined, "the lock is checked first; a locked Brave needs no lsof");
+});
+
+test("relaunch: an old Brave that has not exited (relaunch() → false) is close-pending, never relaunched", async () => {
+  const r = await decide({ exited: false });
+  assert.strictEqual(r.action, "close-pending");
+  assert.strictEqual(r.relaunch, 1);
+  assert.strictEqual((await decide({ exited: true })).action, "relaunched");
+});
+
+test("waitForPidExit: true once the pid is gone (ESRCH); polls signal 0 only; false at the bound, for EPERM (exists), or with no pid", async () => {
+  const esrch = Object.assign(new Error("no such process"), { code: "ESRCH" });
+  const eperm = Object.assign(new Error("not permitted"), { code: "EPERM" });
+  let t = 0;
+  const clock = { now: () => t, _sleep: async (ms) => { t += ms; } };
+  let calls = [];
+  let gone = await bv.waitForPidExit(4242, { ...clock, timeoutMs: 1000, intervalMs: 100, _probe: (p) => { calls.push(p); if (calls.length >= 3) throw esrch; } });
+  assert.strictEqual(gone, true);
+  assert.deepStrictEqual(calls, [4242, 4242, 4242]);
+  t = 0; calls = [];
+  gone = await bv.waitForPidExit(4242, { ...clock, timeoutMs: 1000, intervalMs: 100, _probe: (p) => { calls.push(p); } });
+  assert.strictEqual(gone, false, "still alive at the bound");
+  assert.ok(calls.length >= 10 && calls.length <= 12, String(calls.length));
+  t = 0;
+  assert.strictEqual(await bv.waitForPidExit(4242, { ...clock, timeoutMs: 300, _probe: () => { throw eperm; } }), false, "EPERM: it exists");
+  for (const pid of [null, undefined, 0, -1, 1.5, "4242"]) {
+    assert.strictEqual(await bv.waitForPidExit(pid, { ...clock, _probe: () => assert.fail("probed") }), false, String(pid));
+  }
+  // The real probe against real processes: this one (alive) and an exited child of ours.
+  assert.strictEqual(await bv.waitForPidExit(process.pid, { timeoutMs: 150, intervalMs: 50 }), false);
+  const { spawnSync } = require("node:child_process");
+  const done = spawnSync(process.execPath, ["-e", "0"]);
+  assert.strictEqual(await bv.waitForPidExit(done.pid, { timeoutMs: 500 }), true);
 });
 
 test("relaunch: never while another relay call is running (checked before the lock probe)", async () => {
@@ -203,9 +251,11 @@ test("relaunch: matching or unreadable versions → nothing probed, nothing rela
   }
 });
 
-test("the module never signals a process (no kill call in its source)", () => {
+test("the module never signals a process (its one kill call is waitForPidExit's signal-0 existence check)", () => {
   const src = fs.readFileSync(path.join(__dirname, "..", "src", "brave-version.js"), "utf8");
-  assert.doesNotMatch(src, /process\.kill|\.kill\(|"kill"/);
+  const code = src.replace(/^\s*(\/\/|\*|\/\*\*).*$/gm, "");
+  assert.strictEqual(code.match(/process\.kill\(p, 0\)/g).length, 1);
+  assert.doesNotMatch(code.replace("process.kill(p, 0)", ""), /process\.kill|\.kill\(|"kill"/);
 });
 
 test("buildRelayStatus: braveVersion + braveVersionMismatch next to braveAlive; absent → null / false", () => {

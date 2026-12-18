@@ -39,7 +39,7 @@ const { UNREACHABLE_WS_ENDPOINT } = require("./cdp-identity.js");
 const profileLock = require("./profile-lock.js");
 const { installMetaGuard, installWatchdog } = require("./meta-guard.js");
 const { StatusSidecar, buildRelayStatus, modeAnnouncement, readSidecar, SIDECAR_NAME } = require("./status-sidecar.js");
-const { createVersionCheck, relaunchIfOutdated } = require("./brave-version.js");
+const { createVersionCheck, relaunchIfOutdated, waitForPidExit } = require("./brave-version.js");
 const { tools: ownTools } = require("./own-tools/index.js");
 const { reset: resetUpstreamSync } = require("./own-tools/_upstream-sync.js");
 const { noteLaunchedPages } = require("./own-tools/tabs-new.js");
@@ -67,6 +67,11 @@ const cfCookiesClear = require("./own-tools/cf-cookies-clear.js");
 // Layer local-config.json under env so resolveBdmcpEntry / launch flags see
 // it transparently. pool-shared.js applies the same overlay independently.
 const RELAY_ENV = applyLocalConfigToEnv(process.env);
+// BROWSER_RELAY_IDLE_MINUTES when unset (docs/REFERENCE.md).
+const DEFAULT_IDLE_MINUTES = 45;
+// How long a version relaunch waits for an ATTACHED old Brave to exit after
+// CDP Browser.close before it gives up launching for that call.
+const VERSION_CLOSE_WAIT_MS = 10_000;
 
 /**
  * V0-1/V0-2: ensure that if any post-launch step throws, the live Brave
@@ -514,8 +519,11 @@ async function main() {
   let guardReinstallPromise = null;
   // Brave updated in place under a running Brave (src/brave-version.js): set
   // while relaunchIfBraveOutdated closes the old one; every ensureBrave waits
-  // for it, so no call attaches to (or launches beside) a closing Brave.
+  // for it, so no call attaches to (or launches beside) a closing Brave. It
+  // resolves false when an ATTACHED old Brave had not exited within the wait;
+  // versionClosePendingText then says so to every call that waited.
   let versionRelaunchPromise = null;
+  let versionClosePendingText = null;
   const versionCheck = createVersionCheck();
   // Meta-guard and mode notices for the next tool result (RelayServer prefixes
   // them as separate leading text items).
@@ -588,7 +596,7 @@ async function main() {
   }
 
   // Status sidecar (spec v4 §1c) — cdpPort/bravePid for external consumers.
-  const sidecar = new StatusSidecar({ dir, mode, onTick: () => checkRecordConflict() });
+  const sidecar = new StatusSidecar({ dir, mode, onTick: () => { checkRecordConflict(); if (bridge) braveVersionState(); } });
 
   /** Spec v4 amendment 3: a live legacy record in a dir we hold is a
    *  double-claim by a pre-change relay. Log it and surface it; never
@@ -638,7 +646,7 @@ async function main() {
     // BACKLOG "A Brave relaunched during a SIGTERM shutdown is never closed"
     // (spec v4 amendment 4): no launch or attach once shutdown has begun.
     if (relayShuttingDown) throw new Error("relay shutting down — not launching Brave");
-    if (versionRelaunchPromise) await versionRelaunchPromise;
+    if (versionRelaunchPromise && (await versionRelaunchPromise) === false) throw new Error(versionClosePendingText);
     // An out-of-date Brave is closed here (only when no other call runs and the
     // lock is off), and a new one launched below.
     if (bridge) await relaunchIfBraveOutdated();
@@ -894,9 +902,36 @@ async function main() {
     if (pool.CONFIG.bravePath) return pool.CONFIG.bravePath;
     try { return require("./detect-browser.js").detectBravePath({ env: RELAY_ENV }); } catch { return null; }
   }
-  /** { installed, running, mismatch, frameworkPresent } for this relay's Brave (running null with no Brave). */
+  /**
+   * { installed, running, mismatch, frameworkPresent } for this relay's Brave
+   * (running null with no Brave). Mirrored into the status sidecar
+   * (braveVersion, braveVersionMismatch) for external scripts; written at once
+   * when it changes.
+   */
   function braveVersionState() {
-    return versionCheck.check({ handle: bridge, bravePid: bridge ? sidecar.data.bravePid : null, bravePath: versionBravePath() });
+    const st = versionCheck.check({ handle: bridge, bravePid: bridge ? sidecar.data.bravePid : null, bravePath: versionBravePath() });
+    const braveVersion = bridge ? { installed: st.installed, running: st.running, frameworkPresent: st.frameworkPresent } : null;
+    const braveVersionMismatch = !!st.mismatch;
+    if (JSON.stringify(braveVersion) !== JSON.stringify(sidecar.data.braveVersion) || braveVersionMismatch !== sidecar.data.braveVersionMismatch) {
+      sidecar.update({ braveVersion, braveVersionMismatch }, { force: true });
+    }
+    return st;
+  }
+  /**
+   * The idle reaper's own holds, read with its own checks but none of its side
+   * effects (no idle-clock change, no reap-log line, no reapHeldBy): a reason
+   * string when a fresh keep-alive file or a foreign CDP client says a script
+   * is using this Brave, else null. A failed lsof holds (as the overlap reap's
+   * does): a relaunch closes every tab, so a check that cannot answer waits.
+   */
+  async function externalUseHold() {
+    const kaAge = freshKeepaliveAgeMs(dir, idleWindowMs());
+    if (kaAge !== null) return `${KEEPALIVE_NAME} was touched ${Math.round(kaAge / 1000)}s ago (a script is using this Brave)`;
+    if (!bridge || !port) return null;
+    const r = await listExternalCdpClients({ port, excludePids: cdpClientExcludePids(), timeoutMs: 3000 });
+    if (!r.ok) return `the check for scripts on this Brave's CDP port failed (${r.reason})`;
+    if (r.clients.length > 0) return `a script (pid ${[...new Set(r.clients.map((c) => c.pid))].join(",")}) is driving this Brave over its CDP port`;
+    return null;
   }
   let versionDeferLogged = null;
   /**
@@ -912,26 +947,50 @@ async function main() {
     const b = bridge;
     const state = braveVersionState();
     if (!state.mismatch) return;
+    const what = `Brave was updated while this browser was open (running ${state.running}, installed ${state.installed})`;
+    const kept = mode === "clone"
+      ? "its profile is kept, but this session clone may be re-seeded from its base profile at the launch, which replaces sign-ins made only in the clone"
+      : "its profile (logins) is kept";
     const r = await relaunchIfOutdated({
       state,
       inFlight: () => inFlightRequests,
       probeLock: () => policy.lock.probe(),
+      probeHold: () => externalUseHold(),
       relaunch: () => (versionRelaunchPromise = (async () => {
+        // Read before forgetBrave clears it: for an attached Brave this is the
+        // pid attach-first proved owns our dir (used read-only below).
+        const pid = sidecar.data.bravePid;
         forgetBrave(b);
         await closeBraveHard(b);
+        // A launched Brave is gone once closeBraveHard returns (Playwright
+        // waits for its own child). For an ATTACHED one it only SENT CDP
+        // Browser.close: launching now could re-attach to the closing Brave or
+        // have the pre-launch reap signal it mid-shutdown. Wait for it to exit
+        // (existence checks only, never a signal); if it does not, launch
+        // nothing this call — the next call checks again.
+        if (!b.attached) return true;
+        const gone = await waitForPidExit(pid, { timeoutMs: VERSION_CLOSE_WAIT_MS });
+        if (!gone) {
+          versionClosePendingText = `[browser-mcp-relay] ${what}: the relay asked its old Brave (pid ${pid || "unknown"}, one it attached to) to close, `
+            + `but it had not exited after ${VERSION_CLOSE_WAIT_MS / 1000} s, so no new Brave was launched for this call. Try the call again; the next call checks again.`;
+        }
+        return gone;
       })().finally(() => { versionRelaunchPromise = null; })),
     });
-    const what = `Brave was updated while this browser was open (running ${state.running}, installed ${state.installed})`;
     if (r.action === "relaunched") {
       process.stderr.write(`[mcp-relay] ${what} — closed it; launching the new version\n`);
       reapLog.write("version-relaunch", { running: state.running, installed: state.installed });
-      pushNotice(`[browser-mcp-relay] ${what}: the relay closed its old Brave and launched the new version. Its open tabs were closed; logins are kept.`);
+      pushNotice(`[browser-mcp-relay] ${what}: the relay closed its old Brave and launched the new version. Its open tabs were closed; ${kept}.`);
+    } else if (r.action === "close-pending") {
+      process.stderr.write(`[mcp-relay] ${what} — closed it, but the attached Brave had not exited after ${VERSION_CLOSE_WAIT_MS / 1000} s; not launching this call\n`);
+      reapLog.write("version-relaunch-pending", { running: state.running, installed: state.installed, waitS: VERSION_CLOSE_WAIT_MS / 1000 });
+      throw new Error(versionClosePendingText);
     } else if (r.action === "deferred") {
       if (versionDeferLogged !== r.reason) {
         versionDeferLogged = r.reason;
         process.stderr.write(`[mcp-relay] ${what} — not relaunched: ${r.reason}\n`);
       }
-      pushNotice(`[browser-mcp-relay] ${what}; new tabs may fail to open. Not relaunched now: ${r.reason}. It relaunches on the next browser call once no other call runs and the lock is off (open tabs close; logins are kept).`);
+      pushNotice(`[browser-mcp-relay] ${what}; new tabs may fail to open. Not relaunched now: ${r.reason}. It relaunches on the next browser call once no other call runs, the lock is off and no script is using this Brave (open tabs close; ${kept}).`);
     }
   }
 
@@ -949,7 +1008,7 @@ async function main() {
     }
     if (l.metaGuard) { try { l.metaGuard.close(); } catch {} }
     if (l.signinGuard) { try { l.signinGuard.close(); } catch {} }
-    sidecar.update({ braveAlive: false, cdpPort: null, bravePid: null }, { force: true });
+    sidecar.update({ braveAlive: false, cdpPort: null, bravePid: null, braveVersion: null, braveVersionMismatch: false }, { force: true });
   }
 
   // -- Idle reaper (2026-07-16) --------------------------------------------
@@ -1029,6 +1088,8 @@ async function main() {
   }
 
   let cdpClientCheckFailureLogged = false;
+  /** Whose client sockets to the CDP port are ours (the relay, upstream, Brave itself). */
+  function cdpClientExcludePids() { return [process.pid, upstreamChild && upstreamChild.pid, sidecar.data.bravePid]; }
   /** True when the reap must be skipped: a fresh keep-alive file, or a foreign
    *  process holding an ESTABLISHED CDP connection to the current Brave (both
    *  bump activity). False when neither, or the CDP check failed — unless
@@ -1047,8 +1108,7 @@ async function main() {
       return true;
     }
     if (!bridge || !port) { endReapHold("brave-gone"); return false; }
-    const excludePids = [process.pid, upstreamChild && upstreamChild.pid, sidecar.data.bravePid];
-    const r = await listExternalCdpClients({ port, excludePids, timeoutMs: 3000 });
+    const r = await listExternalCdpClients({ port, excludePids: cdpClientExcludePids(), timeoutMs: 3000 });
     if (!r.ok) {
       if (!cdpClientCheckFailureLogged) {
         cdpClientCheckFailureLogged = true;
@@ -1092,8 +1152,11 @@ async function main() {
 
   const idleMinutesRaw = RELAY_ENV.BROWSER_RELAY_IDLE_MINUTES;
   const idleMinutes = (idleMinutesRaw === undefined || idleMinutesRaw === "")
-    ? 45
+    ? DEFAULT_IDLE_MINUTES
     : parseFloat(idleMinutesRaw);
+  // The keep-alive file's window: one idle window, or the default one while
+  // the reaper is off (the version relaunch honours the file either way).
+  function idleWindowMs() { return (Number.isFinite(idleMinutes) && idleMinutes > 0 ? idleMinutes : DEFAULT_IDLE_MINUTES) * 60_000; }
   if (Number.isFinite(idleMinutes) && idleMinutes > 0) {
     const idleMs = idleMinutes * 60_000;
     // Overlap window (2026-11-12, asks as-ops/ask-fr3yfn, ask-ocrmvy and

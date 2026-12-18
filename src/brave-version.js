@@ -12,7 +12,8 @@
 //              /usr/bin/plutil (2 s timeout); <app> from the exe path.
 //   running    the `<…>.framework/Versions/<v>/Helpers/` segment of a helper
 //              process whose parent is the Brave main pid (one `ps`). The pid is
-//              only READ here — nothing in this module signals anything.
+//              only READ here — nothing in this module signals anything
+//              (waitForPidExit's process.kill(pid, 0) only asks if it exists).
 //
 // macOS only. Any read that fails is null ("unknown"), and unknown is never a
 // mismatch, so it never triggers a relaunch. No network.
@@ -110,20 +111,45 @@ function createVersionCheck({ readInstalled = readInstalledVersion, readRunning 
 /**
  * Relaunch an out-of-date Brave — only when nothing else could be hurt:
  * `inFlight()` (relay calls running, this one included) must be 1, before AND
- * after the lock probe, and `probeLock()` must say unlocked (a throw counts as
- * locked: someone may be typing a password). `relaunch()` is the caller's
- * hard-close of its OWN handle. Unknown or matching versions do nothing.
- * @returns {Promise<{ action: "none" | "deferred" | "relaunched", reason?: string }>}
+ * after the probes; `probeLock()` must say unlocked (a throw counts as
+ * locked: someone may be typing a password); and `probeHold()` — the idle
+ * reaper's own holds (a fresh keep-alive file, a script on the CDP port) —
+ * must return null (a reason string, or a throw, holds). `relaunch()` is the
+ * caller's hard-close of its OWN handle; it resolves false when the old Brave
+ * has not exited yet ("close-pending": the caller must not launch now).
+ * Unknown or matching versions do nothing.
+ * @returns {Promise<{ action: "none" | "deferred" | "relaunched" | "close-pending", reason?: string }>}
  */
-async function relaunchIfOutdated({ state, inFlight, probeLock, relaunch }) {
+async function relaunchIfOutdated({ state, inFlight, probeLock, probeHold = async () => null, relaunch }) {
   if (!state || !state.mismatch) return { action: "none" };
   if (inFlight() > 1) return { action: "deferred", reason: "another relay call is running" };
   let st;
   try { st = await probeLock(); } catch (e) { st = { locked: true, reason: `the lock probe failed: ${e.message}` }; }
   if (!st || st.locked) return { action: "deferred", reason: `the secret-on-page lock is on${st && st.reason ? ` (${st.reason})` : ""}` };
+  let hold;
+  try { hold = await probeHold(); } catch (e) { hold = `the check for scripts using this Brave failed: ${e.message}`; }
+  if (hold) return { action: "deferred", reason: hold };
   if (inFlight() > 1) return { action: "deferred", reason: "another relay call is running" };
-  await relaunch();
-  return { action: "relaunched" };
+  const exited = await relaunch();
+  return exited === false ? { action: "close-pending" } : { action: "relaunched" };
 }
 
-module.exports = { appRootFor, readInstalledVersion, readRunningVersion, createVersionCheck, relaunchIfOutdated };
+/**
+ * Wait for `pid` to exit WITHOUT signalling it: polls process.kill(pid, 0) —
+ * signal 0 sends nothing, it only asks whether the pid exists (the one kill
+ * call in this module). Resolves true once it is gone (ESRCH), false at
+ * `timeoutMs` or for a missing pid (unknown is never "gone"). Seams: _probe,
+ * _sleep, now.
+ */
+async function waitForPidExit(pid, { timeoutMs = 10_000, intervalMs = 100, _probe = (p) => process.kill(p, 0), _sleep = (ms) => new Promise((r) => setTimeout(r, ms)), now = Date.now } = {}) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  const gone = () => { try { _probe(pid); return false; } catch (e) { return !!e && e.code === "ESRCH"; } };
+  const end = now() + timeoutMs;
+  for (;;) {
+    if (gone()) return true;
+    if (now() >= end) return false;
+    await _sleep(intervalMs);
+  }
+}
+
+module.exports = { appRootFor, readInstalledVersion, readRunningVersion, createVersionCheck, relaunchIfOutdated, waitForPidExit };

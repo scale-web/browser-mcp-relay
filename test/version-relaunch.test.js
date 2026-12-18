@@ -5,13 +5,17 @@
 // records and the tool results: relay_status flags the mismatch and never
 // closes anything; the next browser call hard-closes the relay's OWN handle
 // (closeBraveHard, as the idle reaper does) and launches again — but not while
-// another call is running. The lock guard is covered in brave-version.test.js.
+// another call is running, a fresh keep-alive file or a script on the CDP port
+// holds it (the idle reaper's own holds), and, for an ATTACHED Brave (whose
+// close only sends CDP Browser.close), not before its pid has exited. The lock
+// guard is covered in brave-version.test.js.
 
 const test = require("node:test");
 const assert = require("node:assert");
 const fs = require("node:fs");
 const path = require("node:path");
-const { startRelay, waitFor } = require("./helpers/reaper-relay.js");
+const { spawn } = require("node:child_process");
+const { startRelay, waitFor, isAlive, listener, cdpClientChild } = require("./helpers/reaper-relay.js");
 
 const T = { timeout: 30000 };
 const NOTICE = "[browser-mcp-relay]";
@@ -26,6 +30,16 @@ const launches = (dir) => { try { return fs.readFileSync(path.join(dir, "brave-l
 const checks = (dir) => { try { return fs.readFileSync(path.join(dir, "version-checks"), "utf8").trim().split("\n").filter(Boolean).length; } catch { return 0; } };
 const setVersions = (r, v) => fs.writeFileSync(path.join(r.dir, "brave-versions"), JSON.stringify(v));
 const go = (r) => tool(r, "navigation_go-to", { url: "about:blank" });
+const sidecarOf = (r) => JSON.parse(fs.readFileSync(path.join(r.profileDir, ".mcp-relay-status.json"), "utf8"));
+const reapEvents = (r) => { try { return fs.readFileSync(path.join(r.dir, "cache", "reap-events.log"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
+/** A process of ours standing in for an attached Brave's main pid (alive until we stop it). */
+function standIn() { return spawn(process.execPath, ["-e", "setInterval(() => {}, 1e6)"], { stdio: "ignore" }); }
+async function stopStandIn(c) {
+  if (c.exitCode !== null || c.signalCode !== null) return;
+  const exited = new Promise((res) => c.once("exit", res));
+  c.kill("SIGKILL");
+  await exited;
+}
 
 test("mismatch: relay_status flags it and closes nothing; the next browser call hard-closes the relay's own Brave and launches the new one", T, async () => {
   const r = await startRelay({ idleMinutes: "0" });
@@ -40,6 +54,9 @@ test("mismatch: relay_status flags it and closes nothing; the next browser call 
     assert.strictEqual(st.braveAlive, true);
     assert.strictEqual(r.count(/HARNESS brave-closed/g), 0, "relay_status never closes or launches");
     assert.strictEqual(launches(r.dir).length, 1);
+    const side = sidecarOf(r);
+    assert.strictEqual(side.braveVersionMismatch, true, "mirrored into the status sidecar for external scripts");
+    assert.deepStrictEqual(side.braveVersion, { installed: "2.0.0", running: "1.0.0", frameworkPresent: null });
 
     const res = await go(r);
     assert.strictEqual(res.res.isError, undefined, res.text);
@@ -48,10 +65,15 @@ test("mismatch: relay_status flags it and closes nothing; the next browser call 
     assert.deepStrictEqual(launches(r.dir).map((l) => l.split(" ")[0]), ["brave-1", "brave-2"]);
     assert.ok(res.notices.some((t) => /Brave was updated while this browser was open \(running 1\.0\.0, installed 2\.0\.0\): the relay closed its old Brave/.test(t)), res.notices.join("\n"));
     assert.ok(res.notices.some((t) => /Brave LAUNCHED for this call/.test(t)), "the launch is announced as usual");
+    assert.ok(res.notices.some((t) => /open tabs were closed; its profile \(logins\) is kept\./.test(t)), res.notices.join("\n"));
+    assert.strictEqual(r.count(/HARNESS exit-wait/g), 0, "a LAUNCHED Brave is not waited for (Playwright already waited)");
+    assert.deepStrictEqual(reapEvents(r).filter((e) => e.event.startsWith("version")).map((e) => [e.event, e.running, e.installed]), [["version-relaunch", "1.0.0", "2.0.0"]]);
 
     const st2 = JSON.parse((await tool(r, "relay_status")).text);
     assert.strictEqual(st2.braveVersionMismatch, false);
     assert.strictEqual(st2.braveVersion.running, "2.0.0");
+    assert.strictEqual(sidecarOf(r).braveVersionMismatch, false, "the sidecar follows");
+    assert.strictEqual(sidecarOf(r).braveVersion.running, "2.0.0");
     await go(r);
     assert.strictEqual(launches(r.dir).length, 2, "no further relaunch once versions match");
   } finally {
@@ -93,10 +115,15 @@ test("wiring: the relaunch closes the relay's OWN handle (forgetBrave + closeBra
   const body = src.slice(start, src.indexOf("\n  }\n", start));
   assert.match(body, /inFlight: \(\) => inFlightRequests,/);
   assert.match(body, /probeLock: \(\) => policy\.lock\.probe\(\),/);
+  assert.match(body, /probeHold: \(\) => externalUseHold\(\),/);
   assert.match(body, /forgetBrave\(b\);\s+await closeBraveHard\(b\);/);
-  assert.doesNotMatch(body, /process\.kill|\.kill\(|bravePid/);
-  assert.match(src, /if \(versionRelaunchPromise\) await versionRelaunchPromise;\n(\s+\/\/[^\n]*\n)+\s+if \(bridge\) await relaunchIfBraveOutdated\(\);/,
-    "ensureBrave waits for a relaunch in progress before its version check");
+  assert.doesNotMatch(body, /process\.kill|\.kill\(/);
+  const hold = src.slice(src.indexOf("async function externalUseHold()"), src.indexOf("\n  }\n", src.indexOf("async function externalUseHold()")));
+  assert.match(hold, /freshKeepaliveAgeMs\(dir, idleWindowMs\(\)\)/, "the reaper's own keep-alive check");
+  assert.match(hold, /listExternalCdpClients\(\{ port, excludePids: cdpClientExcludePids\(\), timeoutMs: 3000 \}\)/, "the reaper's own CDP-client check, same exclusions");
+  assert.match(src, /const r = await listExternalCdpClients\(\{ port, excludePids: cdpClientExcludePids\(\), timeoutMs: 3000 \}\);/, "the reaper uses the same exclusion list");
+  assert.match(src, /if \(versionRelaunchPromise && \(await versionRelaunchPromise\) === false\) throw new Error\(versionClosePendingText\);\n(\s+\/\/[^\n]*\n)+\s+if \(bridge\) await relaunchIfBraveOutdated\(\);/,
+    "ensureBrave waits for a relaunch in progress (and refuses if its old Brave has not exited) before its version check");
 });
 
 test("unreadable versions (no brave-versions file: the real check on /fake/brave) → no flag, no relaunch", T, async () => {
@@ -109,6 +136,143 @@ test("unreadable versions (no brave-versions file: the real check on /fake/brave
     assert.strictEqual(r.count(/HARNESS brave-closed/g), 0);
     assert.strictEqual(launches(r.dir).length, 1);
   } finally {
+    await r.stop();
+  }
+});
+
+test("attached Brave that has not exited after Browser.close: nothing is launched this call (an error says so, a version-relaunch-pending line is logged); the next call re-evaluates", T, async () => {
+  const old = standIn();
+  const r = await startRelay({ idleMinutes: "0", files: { "exit-wait-ms": "600", attachable: JSON.stringify({ pid: old.pid, port: 10040, wsEndpoint: "ws://127.0.0.1:10040/devtools/browser/attach-1" }) } });
+  try {
+    await go(r);
+    assert.deepStrictEqual(launches(r.dir), ["brave-1 port=10040 attached=true"], "precondition: attached to the stand-in");
+    setVersions(r, { installed: "2.0.0", running: { "brave-1": "1.0.0" } });
+    let err = null;
+    try { await go(r); } catch (e) { err = e; }
+    assert.ok(err, "the call fails rather than launching beside a closing Brave");
+    assert.match(err.message, new RegExp(`asked its old Brave \\(pid ${old.pid}, one it attached to\\) to close, but it had not exited after 10 s, so no new Brave was launched`));
+    assert.strictEqual(r.count(/HARNESS brave-closed brave-1 hard/g), 1, "closed through the relay's own handle");
+    assert.strictEqual(r.count(new RegExp(`HARNESS exit-wait ${old.pid} false`, "g")), 1);
+    assert.strictEqual(launches(r.dir).length, 1, "no launch, no re-attach");
+    assert.ok(isAlive(old.pid), "the old Brave was never signalled");
+    assert.deepStrictEqual(reapEvents(r).filter((e) => e.event.startsWith("version")).map((e) => [e.event, e.running, e.installed]), [["version-relaunch-pending", "1.0.0", "2.0.0"]]);
+    assert.strictEqual(JSON.parse((await tool(r, "relay_status")).text).braveAlive, false, "the handle was forgotten");
+
+    // It exits; the next call finds nothing to attach to and launches the new version.
+    await stopStandIn(old);
+    fs.rmSync(path.join(r.dir, "attachable"));
+    const res = await go(r);
+    assert.strictEqual(res.res.isError, undefined, res.text);
+    assert.deepStrictEqual(launches(r.dir), ["brave-1 port=10040 attached=true", "brave-2 port=10032 attached=false"]);
+  } finally {
+    await stopStandIn(old);
+    await r.stop();
+  }
+});
+
+test("attached Brave: the relaunch waits for its pid to exit (no signal), then launches", T, async () => {
+  const old = standIn();
+  const r = await startRelay({ idleMinutes: "0", files: { "exit-wait-ms": "8000", attachable: JSON.stringify({ pid: old.pid, port: 10041, wsEndpoint: "ws://127.0.0.1:10041/devtools/browser/attach-2" }) } });
+  try {
+    await go(r);
+    setVersions(r, { installed: "2.0.0", running: { "brave-1": "1.0.0" } });
+    fs.rmSync(path.join(r.dir, "attachable")); // once closed it is no longer attachable
+    const pending = go(r);
+    await waitFor(() => r.count(/HARNESS brave-closed brave-1 hard/g) === 1, 5000, "the hard close");
+    await new Promise((res) => setTimeout(res, 400));
+    assert.strictEqual(launches(r.dir).length, 1, "no launch while the old Brave's pid is alive");
+    assert.ok(isAlive(old.pid), "and it was never signalled");
+    await stopStandIn(old);
+    const res = await pending;
+    assert.strictEqual(res.res.isError, undefined, res.text);
+    assert.strictEqual(r.count(new RegExp(`HARNESS exit-wait ${old.pid} true`, "g")), 1);
+    assert.deepStrictEqual(launches(r.dir).map((l) => l.split(" ")[0]), ["brave-1", "brave-2"]);
+    assert.ok(res.notices.some((t) => /the relay closed its old Brave and launched the new version/.test(t)), res.notices.join("\n"));
+  } finally {
+    await stopStandIn(old);
+    await r.stop();
+  }
+});
+
+test("a fresh keep-alive file holds the relaunch (the idle reaper's hold); once it is gone the next call relaunches", T, async () => {
+  const r = await startRelay({ idleMinutes: "0" });
+  try {
+    await go(r);
+    const ka = path.join(r.profileDir, ".mcp-relay-keepalive");
+    fs.writeFileSync(ka, "");
+    setVersions(r, { installed: "2.0.0", running: { "brave-1": "1.0.0" } });
+    const held = await go(r);
+    assert.strictEqual(held.res.isError, undefined, held.text);
+    assert.strictEqual(r.count(/HARNESS brave-closed/g), 0);
+    assert.strictEqual(launches(r.dir).length, 1);
+    assert.ok(held.notices.some((t) => /Not relaunched now: \.mcp-relay-keepalive was touched \d+s ago/.test(t)), held.notices.join("\n"));
+    fs.rmSync(ka);
+    await go(r);
+    assert.strictEqual(r.count(/HARNESS brave-closed brave-1 hard/g), 1);
+    assert.strictEqual(launches(r.dir).length, 2);
+  } finally {
+    await r.stop();
+  }
+});
+
+test("a script driving the Brave over its CDP port (real lsof) holds the relaunch; once it disconnects the next call relaunches", T, async () => {
+  const l = await listener();
+  let ext = null;
+  const r = await startRelay({ idleMinutes: "0", files: { "brave-port": String(l.port) } });
+  try {
+    await go(r);
+    await waitFor(() => l.accepted() >= 1, 3000, "the relay's own CDP connection");
+    const base = l.accepted();
+    ext = cdpClientChild(l.port);
+    await waitFor(() => l.accepted() > base, 3000, "the script's connection");
+    setVersions(r, { installed: "2.0.0", running: { "brave-1": "1.0.0" } });
+    const held = await go(r);
+    assert.strictEqual(r.count(/HARNESS brave-closed/g), 0, "the relay's own and upstream's connections do not hold; the script's does");
+    assert.ok(held.notices.some((t) => new RegExp(`Not relaunched now: a script \\(pid ${ext.pid}\\) is driving this Brave over its CDP port`).test(t)), held.notices.join("\n"));
+    await stopStandIn(ext);
+    await waitFor(() => l.accepted() <= base, 3000, "the script's disconnect");
+    await go(r);
+    assert.strictEqual(r.count(/HARNESS brave-closed brave-1 hard/g), 1);
+    assert.strictEqual(launches(r.dir).length, 2);
+  } finally {
+    if (ext) await stopStandIn(ext);
+    await r.stop();
+    l.close();
+  }
+});
+
+test("clone mode: the notice says the clone may be re-seeded from its base (logins are not promised)", T, async () => {
+  const r = await startRelay({ idleMinutes: "0", files: { "clone-mode": "" } });
+  try {
+    await go(r);
+    setVersions(r, { installed: "2.0.0", running: { "brave-1": "1.0.0" } });
+    const res = await go(r);
+    const n = res.notices.find((t) => /the relay closed its old Brave/.test(t));
+    assert.ok(n, res.notices.join("\n"));
+    assert.match(n, /may be re-seeded from its base profile at the launch, which replaces sign-ins made only in the clone/);
+    assert.doesNotMatch(n, /logins\) is kept|logins are kept/);
+  } finally {
+    await r.stop();
+  }
+});
+
+test("a call that arrives while the relaunch waits for an attached Brave that never exits fails too — it never launches beside it", T, async () => {
+  const old = standIn();
+  const r = await startRelay({ idleMinutes: "0", files: { "exit-wait-ms": "1500", attachable: JSON.stringify({ pid: old.pid, port: 10042, wsEndpoint: "ws://127.0.0.1:10042/devtools/browser/attach-3" }) } });
+  try {
+    await go(r);
+    setVersions(r, { installed: "2.0.0", running: { "brave-1": "1.0.0" } });
+    fs.rmSync(path.join(r.dir, "attachable"));
+    const a = go(r).then(() => null, (e) => e);
+    await waitFor(() => r.count(/HARNESS brave-closed brave-1 hard/g) === 1, 5000, "the hard close");
+    const b = await go(r).then(() => null, (e) => e);
+    const ea = await a;
+    assert.ok(ea && /had not exited after 10 s/.test(ea.message), String(ea));
+    assert.ok(b && /had not exited after 10 s/.test(b.message), `the waiting call: ${b}`);
+    assert.strictEqual(launches(r.dir).length, 1, "neither call launched");
+    assert.ok(isAlive(old.pid));
+  } finally {
+    await stopStandIn(old);
     await r.stop();
   }
 });

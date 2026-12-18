@@ -3,7 +3,11 @@
 //
 // `<profile dir>/.mcp-relay-status.json`, written tmp+rename, mode 0600:
 //   { v, pid, ppid, sessionId, lane, lastToolCallAt, braveAlive, cdpPort,
-//     bravePid, mode, conflict? }
+//     bravePid, braveVersion, braveVersionMismatch, mode, conflict? }
+// braveVersion {installed, running, frameworkPresent} / braveVersionMismatch
+// (src/brave-version.js; null / false with no Brave) are written by index.js
+// whenever a version check's answer changes — each relay_status, each browser
+// call that reuses the Brave, and the minute tick.
 // External consumers (gate 2: own-relay-port.mjs and friends) read cdpPort /
 // bravePid here instead of guessing a port from the slot. Tool-call activity is
 // written at most once a minute (an unref'd interval); Brave and mode changes
@@ -51,6 +55,8 @@ class StatusSidecar {
       braveAlive: false,
       cdpPort: null,
       bravePid: null,
+      braveVersion: null,
+      braveVersionMismatch: false,
       mode,
     };
     this.timer = null;
