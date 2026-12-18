@@ -9,7 +9,6 @@ const assert = require("node:assert");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const mkTmp = require("./helpers/tmp-dirs.js").tmpDirs(test.after); // temp folders made here, removed when the file is done
 const { spawn, spawnSync } = require("node:child_process");
 const { REPO, isolated, SKIP_MSG } = require("./helpers/isolation.js");
 
@@ -141,6 +140,8 @@ const exitedWithin = async (s, ms) => {
 };
 // A test that times out never reaches its finally: kill what it left (this file's stubs and fake relays only).
 test.after(async () => { for (const s of LIVE) await s.stop(); });
+// Registered after the stopper above, so it runs after it: a stub stopped there may still write its log (recreating its folder).
+const mkTmp = require("./helpers/tmp-dirs.js").tmpDirs(test.after); // temp folders made here, removed when the file is done
 
 test("handshake: initialize / initialized / tools/list / ping answered by the stub, no relay started", OPTS, async () => {
   const s = startStub();

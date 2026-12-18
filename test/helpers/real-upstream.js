@@ -69,7 +69,7 @@ function startRealUpstream(wsEndpoint, { patched = true } = {}) {
       TELEMETRY_ENABLE: "false",
     },
   });
-  child.once("exit", () => fs.rmSync(tmp, { recursive: true, force: true }));
+  child.once("exit", () => { try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {} });   // best-effort, as below
   let err = "";
   child.stderr.on("data", (c) => { err += c; });
   const client = new UpstreamClient(child.stdout, child.stdin);
