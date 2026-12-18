@@ -3,7 +3,11 @@
 //
 // `<profile dir>/.mcp-relay-status.json`, written tmp+rename, mode 0600:
 //   { v, pid, ppid, sessionId, lane, lastToolCallAt, braveAlive, cdpPort,
-//     bravePid, braveVersion, braveVersionMismatch, mode, conflict? }
+//     bravePid, braveVersion, braveVersionMismatch, mode, ctlSocket, ctlRefused,
+//     conflict? }
+// ctlSocket: this relay's control socket (src/ctl-socket.js,
+// <cache root>/ctl/<pid>.sock; scripts/relay-ensure.js reads it), or null with
+// ctlRefused saying why (the plain-flags relay refuses; an open that failed).
 // braveVersion {installed, running, frameworkPresent} / braveVersionMismatch
 // (src/brave-version.js; null / false with no Brave) are written by index.js
 // whenever a version check's answer changes — each relay_status, each browser
@@ -58,6 +62,8 @@ class StatusSidecar {
       braveVersion: null,
       braveVersionMismatch: false,
       mode,
+      ctlSocket: null,
+      ctlRefused: null,
     };
     this.timer = null;
   }

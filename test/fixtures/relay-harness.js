@@ -335,6 +335,21 @@ if (lsofBin) {
   });
 }
 
+// $HARNESS_DIR/ctl-minute-ms = N: a control-socket ensure's holdMinutes are
+// N ms each instead of a minute (re-read on every ensure). The socket itself,
+// its request checks and the relay's ensure path stay real.
+{
+  const realCtl = require(path.join(SRC, "ctl-socket.js"));
+  stubModule(path.join(SRC, "ctl-socket.js"), {
+    ...realCtl,
+    holdMs: (m) => {
+      let ms = null;
+      try { ms = Number(fs.readFileSync(path.join(dir, "ctl-minute-ms"), "utf8")); } catch { /* a real minute */ }
+      return ms > 0 ? m * ms : realCtl.holdMs(m);
+    },
+  });
+}
+
 function killCurrentBrave() {
   const h = current;
   fs.writeFileSync(path.join(dir, "brave-alive"), "dead");
