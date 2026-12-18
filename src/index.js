@@ -1109,6 +1109,14 @@ async function main() {
   // control-socket ensure (src/ctl-socket.js) for its 1-10 min hold. Never
   // moves the idle clock: once the hold ends, the reaper's own rules apply.
   let ensureHoldUntil = 0;
+  // Fix round 1 (no keep-alive by looping ensure): tool calls seen, and, for
+  // the last ensure hold granted, that count and the Brave it was granted for.
+  // One hold per Brave until a tool call: a later ensure for the same Brave
+  // with no tool call since (the hold still running, or ended and not yet
+  // reaped) gets the port but no new or longer hold.
+  let toolCallSeq = 0;
+  let ensureHoldSeq = -1;
+  let ensureHoldBrave = null;
   // Overlap-window log state (review r1 L2): an overlap hold is logged once per
   // reason, and a failed lsof once, per idle period — activity starts a new one.
   let lastOverlapHold = null;
@@ -1453,12 +1461,18 @@ async function main() {
    * while it runs, then the same secret-on-page lock probe a tool call gets
    * (locked or unprobeable → refused: someone may be signing in). On success
    * the reaper is held off for holdMinutes — a bounded hold, never the idle
-   * clock — and the port is returned. One reap-events.log line per ensure.
+   * clock — and the port is returned. One hold per Brave until a tool call:
+   * an ensure that arrives after an earlier ensure's hold was granted for the
+   * same Brave, with no tool call since, gets the port but does NOT extend
+   * (or renew) the hold — a caller looping on ensure cannot turn it into a
+   * keep-alive. A tool call, or a Brave this ensure launched, re-arms it. One
+   * reap-events.log line per ensure.
    */
   async function ctlEnsure({ dir: want, holdMinutes }) {
     let launched = false;
     let reason = null;
     let result = null;
+    let holdGranted = null;
     inFlightRequests++;
     try {
       if (relayShuttingDown) { reason = "shutting-down"; throw new Error("relay shutting down"); }
@@ -1467,20 +1481,29 @@ async function main() {
       let b;
       try { b = await ensureBrave(call); } catch (e) { reason = "launch-failed"; throw e; }
       launched = !!call.launchNotice;
+      if (launched) {
+        // Announced even when the lock refuses the ensure below: the Brave is up either way.
+        pushNotice(`[browser-mcp-relay] Brave was LAUNCHED outside a tool call by a local script (the relay's control socket, scripts/relay-ensure.js; pid ${sidecar.data.bravePid || "unknown"}, profile "${project}"). A relay_status read before this is out of date.`);
+      }
       let st;
       try { st = await policy.lock.probe(); } catch { st = { locked: true, reason: "the lock probe failed — fail closed" }; }
       if (st.locked) { reason = "locked"; throw new Error(`refused: the secret-on-page lock is on (${st.reason}); someone may be signing in — try again later`); }
       if (bridge !== b || !b.port) { reason = "brave-gone"; throw new Error("Brave went away during the ensure; try again"); }
-      ensureHoldUntil = Math.max(ensureHoldUntil, Date.now() + ctlSocket.holdMs(holdMinutes));
-      if (launched) {
-        pushNotice(`[browser-mcp-relay] Brave was LAUNCHED outside a tool call by a local script (the relay's control socket, scripts/relay-ensure.js; pid ${sidecar.data.bravePid || "unknown"}, profile "${project}"). A relay_status read before this is out of date.`);
+      if (ensureHoldSeq === toolCallSeq && ensureHoldBrave === b) {
+        holdGranted = false;
+      } else {
+        ensureHoldUntil = Math.max(ensureHoldUntil, Date.now() + ctlSocket.holdMs(holdMinutes));
+        ensureHoldSeq = toolCallSeq;
+        ensureHoldBrave = b;
+        holdGranted = true;
       }
       result = b.port;
       return result;
     } finally {
       inFlightRequests--;
-      reapLog.write("ctl-ensure", { ok: result !== null, launched, holdMinutes, ...(reason ? { reason } : {}) });
-      process.stderr.write(`[mcp-relay] control socket ensure: ${result !== null ? `ok (port ${result}${launched ? ", launched" : ""}, reaper held ${holdMinutes} min)` : `refused (${reason || "error"})`}\n`);
+      reapLog.write("ctl-ensure", { ok: result !== null, launched, holdMinutes, ...(holdGranted !== null ? { holdGranted } : {}), ...(reason ? { reason } : {}) });
+      const held = holdGranted ? `reaper held ${holdMinutes} min` : "no new hold: an earlier ensure already held this Brave and no tool call since";
+      process.stderr.write(`[mcp-relay] control socket ensure: ${result !== null ? `ok (port ${result}${launched ? ", launched" : ""}, ${held})` : `refused (${reason || "error"})`}\n`);
     }
   }
   let ctl = null;
@@ -1491,10 +1514,12 @@ async function main() {
       onEnsure: ctlEnsure,
       log: (m) => process.stderr.write(`[mcp-relay] ${m}\n`),
     });
-    sidecar.update({ ctlSocket: ctl.path, ctlRefused: null }, { force: true });
+    // Staged, not written: the sidecar file must not appear before this
+    // relay's first real write trigger (status-sidecar.js stage()).
+    sidecar.stage({ ctlSocket: ctl.path, ctlRefused: null });
     process.stderr.write(`[mcp-relay] control socket at ${ctl.path} (ensure only; scripts/relay-ensure.js)\n`);
   } catch (e) {
-    sidecar.update({ ctlSocket: null, ctlRefused: e.message }, { force: true });
+    sidecar.stage({ ctlSocket: null, ctlRefused: e.message });
     if (!plain) process.stderr.write(`[mcp-relay] control socket not opened: ${e.message}\n`);
   }
 
@@ -1550,6 +1575,7 @@ async function main() {
   server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
     bumpActivity();
     endReapHold("mcp-call");
+    toolCallSeq++;
     sidecar.update({ lastToolCallAt: new Date().toISOString() });
     inFlightRequests++;
     try { return await relay.handleToolsCall(req.params, extra); } finally { inFlightRequests--; bumpActivity(); }

@@ -147,6 +147,50 @@ test("a stale socket of ours at our pid's path is replaced; a regular file or sy
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+test("start sweeps sockets left by relays that are gone: <pid>.sock of a dead pid, a socket of ours, is removed; a live or EPERM pid, a regular file, a symlink and other names are kept", T, async () => {
+  const { spawn } = require("node:child_process");
+  const root = tmpRoot();
+  const elsewhere = tmpRoot();
+  const live = spawn(process.execPath, ["-e", "setInterval(() => {}, 1e6)"], { stdio: "ignore" });
+  let h = null;
+  try {
+    const dead = spawn(process.execPath, ["-e", ""]);
+    await new Promise((r) => dead.once("exit", r));
+    const dir = ctl.ctlDir(root);
+    fs.mkdirSync(dir, { mode: 0o700 });
+    const at = (name) => path.join(dir, name);
+    const stale = async (name) => { const tmp = at("tmp.sock"); await staleSocketAt(tmp); fs.renameSync(tmp, at(name)); };
+    await stale(`${dead.pid}.sock`); // a dead relay's: removed
+    await stale(`${live.pid}.sock`); // a live process's: kept
+    await stale("1.sock"); // launchd, another user's process: EPERM → kept
+    await stale("abc.sock"); // not a pid name: kept
+    const target = path.join(elsewhere, "t.sock");
+    await staleSocketAt(target);
+    // Two more pids nobody has (ESRCH), for names that must be kept anyway.
+    const free = [];
+    for (let p = dead.pid + 1; free.length < 2 && p < dead.pid + 500; p++) {
+      try { process.kill(p, 0); } catch (e) { if (e.code === "ESRCH") free.push(p); }
+    }
+    assert.strictEqual(free.length, 2, "precondition: two unused pids");
+    const linkName = `${free[0]}.sock`;
+    const fileName = `${free[1]}.sock`;
+    fs.symlinkSync(target, at(linkName)); // a symlink to a dead socket: never followed, kept
+    fs.writeFileSync(at(fileName), "x"); // a regular file: kept
+    const logs = [];
+    h = await ctl.startCtlSocket({ cacheRoot: root, plain: false, onEnsure: async () => 1, log: (m) => logs.push(m) });
+    const left = fs.readdirSync(dir).sort();
+    assert.deepStrictEqual(left, [fileName, `${live.pid}.sock`, `${process.pid}.sock`, "1.sock", linkName, "abc.sock"].sort());
+    assert.ok(fs.lstatSync(at(linkName)).isSymbolicLink());
+    assert.ok(fs.lstatSync(target).isSocket(), "the symlink's target untouched");
+    assert.ok(logs.some((m) => m.includes(`removed 1 left by relays that are gone (${dead.pid}.sock)`)), logs.join("\n"));
+  } finally {
+    if (h) h.close();
+    live.kill("SIGKILL");
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(elsewhere, { recursive: true, force: true });
+  }
+});
+
 test("plain-flags: no socket is opened (refused with the reason)", T, async () => {
   const root = tmpRoot();
   try {

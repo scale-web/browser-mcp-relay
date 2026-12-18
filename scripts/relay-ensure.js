@@ -18,7 +18,10 @@
 //      the secret-on-page lock is on, the launch failed, …
 //   2  usage
 //   3  no live relay session owns that profile (open the session, or call a
-//      browser tool in it) — nothing was launched
+//      browser tool in it) — nothing was launched. A relay names its socket in
+//      its status sidecar, which it writes only from its first tool call (or
+//      Brave launch) on, so a session that has made no tool call yet is exit 3
+//      too: any tool call (relay_status launches no Brave) fixes that.
 //   4  --project matched more than one live session: pass --profile
 //
 // --hold-minutes (1-10, default 5): the idle reaper leaves this Brave alone for
@@ -85,7 +88,9 @@ function relayFor(profileDir, cacheRoot) {
   const noRelay = (why) => new EnsureError(EXIT.NO_RELAY, `no live relay session owns ${profileDir} (${why}); open that session or call a browser tool in it — nothing was launched`);
   const sidecarPath = path.join(profileDir, SIDECAR_NAME);
   let st;
-  try { st = fs.lstatSync(sidecarPath); } catch { throw noRelay("no status sidecar"); }
+  // A relay writes its sidecar only from its first tool call or Brave launch
+  // on (never at start: /next reads one as "this session used the relay").
+  try { st = fs.lstatSync(sidecarPath); } catch { throw noRelay("no status sidecar: no session has called a browser tool on it yet, or it has ended"); }
   if (!st.isFile() || !uidOk(st)) throw noRelay("its status sidecar is not a regular file of yours");
   let side;
   try { side = JSON.parse(fs.readFileSync(sidecarPath, "utf8")); } catch { throw noRelay("unreadable status sidecar"); }

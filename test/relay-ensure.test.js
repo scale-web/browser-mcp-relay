@@ -29,6 +29,12 @@ async function tool(r, name, args = {}) {
   return { res, notices: res.content.filter((c) => c.text.startsWith(NOTICE)).map((c) => c.text) };
 }
 const go = (r) => tool(r, "navigation_go-to", { url: "about:blank" });
+// relay_status: a tool call that launches no Brave. The relay writes its status
+// sidecar (which names the socket) only from its first real write on — a tool
+// call, a Brave launch — so a client can find the socket only after one.
+const status = (r) => tool(r, "relay_status");
+const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+const sidecarFile = (profileDir) => path.join(profileDir, ".mcp-relay-status.json");
 
 /** Run the client; resolves { code, stdout, stderr }. */
 function client(args) {
@@ -50,9 +56,32 @@ async function endRelay(r) {
   await exited;
 }
 
+test("before any tool call the relay writes NO status sidecar (initialize + tools/list, sidecar ticks included); the client exits 3 and says to call a browser tool; after one, the sidecar names the socket", T, async () => {
+  // idleMinutes 1 + reaper-tick-ms 50: every 60 s interval in the relay — the
+  // sidecar's own write tick included — fires every 50 ms, so ~30 ticks run.
+  const r = await startRelay({ idleMinutes: "1", files: { "reaper-tick-ms": "50" } });
+  try {
+    await r.request("tools/list", {});
+    await sleep(1500);
+    assert.strictEqual(fs.existsSync(sidecarFile(r.profileDir)), false, "no status file before a tool call (~/.claude/commands/next.md reads one as 'this session used the relay')");
+    assert.ok(fs.existsSync(path.join(r.dir, "cache", "ctl")), "precondition: the socket is open all the same");
+    const out = await ensureVia(r);
+    assert.strictEqual(out.code, 3, out.stderr);
+    assert.match(out.stderr, /no status sidecar.*call a browser tool in it.*nothing was launched/);
+    assert.strictEqual(launches(r.dir).length, 0);
+    await status(r);
+    const side = sidecarOf(r.profileDir);
+    assert.ok(side.ctlSocket && side.ctlSocket.endsWith(`${side.pid}.sock`), "the first real write carries the staged socket path");
+    assert.strictEqual(launches(r.dir).length, 0, "relay_status launched nothing");
+  } finally {
+    await r.stop();
+  }
+});
+
 test("no Brave: ensure runs the relay's normal launch path and prints the port; the sidecar names a 0600 socket in a 0700 folder; the session is told; shutdown removes the socket", T, async () => {
   const r = await startRelay({ idleMinutes: "0" });
   try {
+    await status(r);
     const side = sidecarOf(r.profileDir);
     const sock = path.join(r.dir, "cache", "ctl", `${side.pid}.sock`);
     assert.strictEqual(side.ctlSocket, sock);
@@ -105,7 +134,8 @@ test("the reaper is held for the ensure's window (not the idle clock), then reap
   // ensure would reap.
   const r = await startRelay({ idleMinutes: "0.01", files: { "reaper-tick-ms": "50", "ctl-minute-ms": "1500" } });
   try {
-    await new Promise((res) => setTimeout(res, 700));
+    await status(r);
+    await sleep(700);
     const t0 = Date.now();
     const out = await ensureVia(r, "--hold-minutes", "1");
     assert.strictEqual(out.code, 0, out.stderr);
@@ -151,6 +181,7 @@ test("plain-flags relay: no control socket; the sidecar and the client say why; 
   });
   try {
     const profileDir = path.join(r.dir, "cache", "profiles-plainflags", "harness");
+    await status(r);
     const side = sidecarOf(profileDir);
     assert.strictEqual(side.ctlSocket, null);
     assert.strictEqual(side.ctlRefused, ctl.PLAINFLAGS_REFUSAL);
@@ -169,6 +200,7 @@ test("plain-flags relay: no control socket; the sidecar and the client say why; 
 test("a concurrent tool call and ensure share one launch: one Brave", T, async () => {
   const r = await startRelay({ idleMinutes: "0", files: { "launch-delay-ms": "800" } });
   try {
+    await status(r);
     const [res, out] = await Promise.all([go(r), ensureVia(r)]);
     assert.strictEqual(res.res.isError, undefined);
     assert.strictEqual(out.code, 0, out.stderr);
@@ -182,6 +214,7 @@ test("a concurrent tool call and ensure share one launch: one Brave", T, async (
 test("the relay refuses an ensure for a dir it does not own (a stale sidecar whose pid another relay now has)", T, async () => {
   const r = await startRelay({ idleMinutes: "0" });
   try {
+    await status(r);
     const sock = sidecarOf(r.profileDir).ctlSocket;
     const reply = await new Promise((resolve, reject) => {
       const s = net.connect(sock);
@@ -295,18 +328,105 @@ test("client --project: one live session → that profile; two → exit 4 naming
   }
 });
 
-test("wiring: ensure counts as an in-flight call, probes the real lock, holds the reaper by a bounded deadline, and shutdown closes the socket", () => {
+test("a caller looping on ensure cannot keep the Brave: no ensure extends or renews another's hold until a tool call; the Brave is reaped once the first hold ends", T, async () => {
+  // 0.6 s idle window, 50 ms ticks, a 1.5 s hold; an ensure every ~300 ms for 4 s.
+  const r = await startRelay({ idleMinutes: "0.01", files: { "reaper-tick-ms": "50", "ctl-minute-ms": "1500" } });
+  try {
+    await status(r);
+    await sleep(700);
+    const t0 = Date.now();
+    let reapedAfter = null;
+    const reaped = waitFor(() => r.count(/HARNESS brave-closed brave-1 hard/g) === 1, 8000, "brave-1 reaped while the loop runs")
+      .then(() => { reapedAfter = Date.now() - t0; });
+    while (Date.now() - t0 < 4000) {
+      const out = await ensureVia(r, "--hold-minutes", "1");
+      assert.strictEqual(out.code, 0, out.stderr);
+      await sleep(300);
+    }
+    await reaped;
+    assert.ok(reapedAfter >= 1400 && reapedAfter < 2600, `reaped ${reapedAfter} ms after the first ensure: once its 1.5 s hold ended, not later`);
+    const ev = ensures(r);
+    assert.ok(ev.length >= 6, `${ev.length} ensures`);
+    assert.deepStrictEqual(ev[0], { ok: true, launched: true, holdMinutes: 1 });
+    const granted = reapEvents(r).filter((e) => e.event === "ctl-ensure").map((e) => [e.launched, e.holdGranted]);
+    assert.deepStrictEqual(granted[0], [true, true], "the first ensure holds");
+    assert.deepStrictEqual(granted[1], [false, false], "the next, for the same Brave, does not");
+    for (const [launched, held] of granted) assert.strictEqual(held, launched, "a hold only for a Brave the ensure launched (no tool call ran)");
+    assert.ok(launches(r.dir).length >= 2, "the loop's next ensure after the reap started a new Brave (with a hold of its own)");
+  } finally {
+    await r.stop();
+  }
+});
+
+test("a tool call re-arms the hold: ensure holds, a second ensure does not, a tool call, then an ensure holds again", T, async () => {
+  const r = await startRelay({ idleMinutes: "0" });
+  try {
+    await status(r);
+    for (const step of ["ensure", "ensure", "tool", "ensure", "ensure"]) {
+      if (step === "tool") { await status(r); continue; }
+      const out = await ensureVia(r);
+      assert.strictEqual(out.code, 0, out.stderr);
+    }
+    assert.deepStrictEqual(reapEvents(r).filter((e) => e.event === "ctl-ensure").map((e) => e.holdGranted), [true, false, true, false]);
+    assert.strictEqual(launches(r.dir).length, 1);
+    assert.match(r.stderr(), /no new hold: an earlier ensure already held this Brave and no tool call since/);
+  } finally {
+    await r.stop();
+  }
+});
+
+test("the secret-on-page lock refuses an ensure, with no port: with no Brave (the launch still happens and the session is told) and with a live one (no relaunch)", T, async () => {
+  const r = await startRelay({ idleMinutes: "0" });
+  try {
+    await status(r);
+    fs.writeFileSync(path.join(r.dir, "force-locked"), "");
+    let out = await ensureVia(r);
+    assert.strictEqual(out.code, 1, out.stderr);
+    assert.strictEqual(out.stdout, "", "no port");
+    assert.match(out.stderr, /secret-on-page lock is on \(harness: forced\)/);
+    assert.strictEqual(launches(r.dir).length, 1, "the launch ran before the probe (a Brave must exist to probe)");
+    const res = await status(r);
+    assert.ok(res.notices.some((t) => /Brave was LAUNCHED outside a tool call by a local script/.test(t)), "the session is told of the Brave even though the ensure was refused");
+
+    out = await ensureVia(r);
+    assert.strictEqual(out.code, 1, out.stderr);
+    assert.strictEqual(out.stdout, "");
+    assert.strictEqual(launches(r.dir).length, 1, "a live Brave: no relaunch");
+    assert.deepStrictEqual(ensures(r), [
+      { ok: false, launched: true, holdMinutes: 5, reason: "locked" },
+      { ok: false, launched: false, holdMinutes: 5, reason: "locked" },
+    ]);
+    fs.rmSync(path.join(r.dir, "force-locked"));
+    out = await ensureVia(r);
+    assert.strictEqual(out.code, 0, `lock off again: ${out.stderr}`);
+  } finally {
+    await r.stop();
+  }
+});
+
+test("a slow lock probe on an idle relay: the ensure is an in-flight call, so nothing is reaped mid-ensure and it gets the port", T, async () => {
+  // 0.6 s idle window, 50 ms ticks; the probe takes 1.5 s, run after the launch.
+  const r = await startRelay({ idleMinutes: "0.01", files: { "reaper-tick-ms": "50", "ctl-minute-ms": "300", "lock-delay-ms": "1500" } });
+  try {
+    await status(r);
+    await sleep(700);
+    const out = await ensureVia(r, "--hold-minutes", "1");
+    assert.strictEqual(out.code, 0, out.stderr);
+    assert.strictEqual(out.stdout, "10032\n");
+    assert.strictEqual(r.count(/HARNESS lock-probe-started/g), 1, "precondition: the probe was the slow one");
+    assert.strictEqual(r.count(/HARNESS brave-closed/g), 0, "not reaped during the ensure");
+    assert.deepStrictEqual(ensures(r), [{ ok: true, launched: true, holdMinutes: 1 }]);
+    await waitFor(() => r.count(/HARNESS brave-closed brave-1 hard/g) === 1, 5000, "reaped once the ensure and its hold are over");
+  } finally {
+    await r.stop();
+  }
+});
+
+test("wiring: the hold is a deadline of its own (never the idle clock), checked before and after the tick's async checks; the plain-flags flag reaches startCtlSocket; shutdown closes the socket", () => {
   const src = fs.readFileSync(path.join(__dirname, "..", "src", "index.js"), "utf8");
   const start = src.indexOf("async function ctlEnsure(");
   assert.ok(start > 0);
   const body = src.slice(start, src.indexOf("\n  }\n", start));
-  assert.match(body, /inFlightRequests\+\+;\n\s+try \{/, "counted before anything awaits");
-  assert.match(body, /\} finally \{\n\s+inFlightRequests--;/);
-  assert.match(body, /b = await ensureBrave\(call\)/, "the same ensureBrave a tool call runs");
-  assert.match(body, /st = await policy\.lock\.probe\(\)/, "the same lock");
-  assert.match(body, /if \(st\.locked\) \{ reason = "locked"; throw /);
-  assert.match(body, /if \(want !== ownDirReal\)/);
-  assert.match(body, /ensureHoldUntil = Math\.max\(ensureHoldUntil, Date\.now\(\) \+ ctlSocket\.holdMs\(holdMinutes\)\)/);
   assert.doesNotMatch(body, /lastActivityAt|bumpActivity/, "never the idle clock");
   assert.strictEqual((src.match(/if \(Date\.now\(\) < ensureHoldUntil\) return;/g) || []).length, 2, "checked before and after the tick's async hold checks");
   assert.match(src, /plain,\n\s+onEnsure: ctlEnsure,/, "the plain-flags flag reaches startCtlSocket");

@@ -45,6 +45,28 @@ test("sidecar: activity is written at most once per interval; state changes are 
   }
 });
 
+test("sidecar stage(): never creates the file on its own (not at start, not on a tick); the next real write carries it", () => {
+  const dir = tmp();
+  let now = 1_000_000;
+  const s = new StatusSidecar({ dir, mode: "base", _now: () => now, intervalMs: 20 });
+  const p = path.join(dir, SIDECAR_NAME);
+  try {
+    s.start();
+    s.stage({ ctlSocket: "/x/ctl/1.sock", ctlRefused: null });
+    s.flush(); // what the interval tick does
+    now += 120_000;
+    s.flush();
+    assert.strictEqual(fs.existsSync(p), false, "staged fields alone write nothing");
+    s.update({ lastToolCallAt: "t1" });
+    const d = JSON.parse(fs.readFileSync(p, "utf8"));
+    assert.strictEqual(d.ctlSocket, "/x/ctl/1.sock", "carried by the first real write");
+    assert.strictEqual(d.lastToolCallAt, "t1");
+  } finally {
+    s.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("relay_status holder view: a legacy holder's activity is 'unknown (pre-change relay)'; a v2 holder's comes from its sidecar", () => {
   const dir = tmp();
   try {

@@ -8,6 +8,10 @@
 // ctlSocket: this relay's control socket (src/ctl-socket.js,
 // <cache root>/ctl/<pid>.sock; scripts/relay-ensure.js reads it), or null with
 // ctlRefused saying why (the plain-flags relay refuses; an open that failed).
+// Both are staged at relay start and written only with the first real write
+// (a tool call, a Brave launch, …): the file must not exist before then, since
+// ~/.claude/commands/next.md reads its existence for a session as "this
+// session used the relay" and then probes it (which launches a Brave).
 // braveVersion {installed, running, frameworkPresent} / braveVersionMismatch
 // (src/brave-version.js; null / false with no Brave) are written by index.js
 // whenever a version check's answer changes — each relay_status, each browser
@@ -73,6 +77,17 @@ class StatusSidecar {
     Object.assign(this.data, partial);
     this.dirty = true;
     if (force || this._now() - this.lastWriteAt >= this.intervalMs) this.flush();
+  }
+
+  /**
+   * Merge `partial` WITHOUT a write of its own: it goes out with the next
+   * write something else triggers (a tool call, a Brave launch or close, a
+   * conflict). For fields that must not create the file by themselves (fix
+   * round 1, plan C: ctlSocket / ctlRefused are known at relay start, but
+   * /next reads the file's existence as "this session used the relay").
+   */
+  stage(partial) {
+    Object.assign(this.data, partial);
   }
 
   flush() {

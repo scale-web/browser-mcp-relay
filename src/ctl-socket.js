@@ -89,6 +89,38 @@ function clearStaleSocket(sockPath) {
 }
 
 /**
+ * Remove sockets a SIGKILLed relay left in the ctl folder (fix round 1): only
+ * entries named <digits>.sock whose pid is gone (signal 0 → ESRCH; EPERM or
+ * alive → kept) that are sockets this user owns (lstat: a symlink is never
+ * followed, and never removed). `ownPid`'s own path is clearStaleSocket's.
+ * Returns the names removed.
+ */
+function sweepDeadSockets(dir, ownPid = process.pid) {
+  const removed = [];
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch { return removed; }
+  for (const name of names) {
+    const m = /^([1-9][0-9]{0,6})\.sock$/.exec(name);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    if (pid === ownPid) continue;
+    const p = path.join(dir, name);
+    let st;
+    try { st = fs.lstatSync(p); } catch { continue; }
+    if (!st.isSocket()) continue;
+    if (typeof process.getuid === "function" && st.uid !== process.getuid()) continue;
+    let gone = false;
+    try { process.kill(pid, 0); } catch (e) { gone = e.code === "ESRCH"; }
+    if (!gone) continue;
+    try {
+      const again = fs.lstatSync(p);
+      if (again.ino === st.ino) { fs.unlinkSync(p); removed.push(name); } // the same socket file still
+    } catch { /* gone meanwhile */ }
+  }
+  return removed;
+}
+
+/**
  * Listen on <cacheRoot>/ctl/<pid>.sock. Resolves { path, close() }.
  * onEnsure({ dir, holdMinutes }) resolves the CDP port or throws (its message
  * is the reply's error). It is never given anything else from the caller.
@@ -102,6 +134,10 @@ async function startCtlSocket({ cacheRoot, plain, onEnsure, pid = process.pid, l
   if (Buffer.byteLength(sockPath) > SUN_PATH_MAX) throw new Error(`control socket path is ${Buffer.byteLength(sockPath)} bytes, over the ${SUN_PATH_MAX}-byte limit: ${sockPath}`);
   ensurePrivateDir(dir);
   clearStaleSocket(sockPath);
+  try {
+    const swept = sweepDeadSockets(dir, pid);
+    if (swept.length) log(`control socket: removed ${swept.length} left by relays that are gone (${swept.join(", ")})`);
+  } catch (e) { log(`control socket: sweep of dead relays' sockets failed: ${e.message}`); }
 
   let busy = false;
   const server = net.createServer((sock) => {
@@ -152,7 +188,8 @@ async function startCtlSocket({ cacheRoot, plain, onEnsure, pid = process.pid, l
      * unlinks a listening pipe's path when the server closes (measured: Node
      * v26 on macOS), so the ino-checked unlink here is the fallback for a
      * platform that does not. Only a SIGKILLed relay leaves the file behind;
-     * the next relay with that pid replaces it (clearStaleSocket).
+     * the next relay with that pid replaces it (clearStaleSocket), and any
+     * relay starting once that pid is gone removes it (sweepDeadSockets).
      */
     close() {
       if (closed) return;
@@ -168,5 +205,5 @@ async function startCtlSocket({ cacheRoot, plain, onEnsure, pid = process.pid, l
 
 module.exports = {
   CTL_DIRNAME, MAX_LINE, READ_TIMEOUT_MS, HOLD_MIN, HOLD_MAX, HOLD_DEFAULT, SUN_PATH_MAX, PLAINFLAGS_REFUSAL,
-  ctlDir, ctlSocketPath, holdMs, parseRequest, ensurePrivateDir, clearStaleSocket, startCtlSocket,
+  ctlDir, ctlSocketPath, holdMs, parseRequest, ensurePrivateDir, clearStaleSocket, sweepDeadSockets, startCtlSocket,
 };

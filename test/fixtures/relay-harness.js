@@ -350,6 +350,30 @@ if (lsofBin) {
   });
 }
 
+// The default relay's secret-on-page lock (src/default-lock.js), re-read on
+// every probe: $HARNESS_DIR/force-locked → the probe reports locked (reason
+// "harness: forced"); $HARNESS_DIR/lock-delay-ms = N → each probe takes N ms
+// longer (logs "HARNESS lock-probe-started"). Neither file: the real probe.
+// The policy's own use of the probe (before / after a tool call) sees the same.
+{
+  const realDefaultLock = require(path.join(SRC, "default-lock.js"));
+  stubModule(path.join(SRC, "default-lock.js"), {
+    ...realDefaultLock,
+    createDefaultLockPolicy: (o) => {
+      const p = realDefaultLock.createDefaultLockPolicy(o);
+      const realProbe = p.lock.probe;
+      p.lock.probe = async (...args) => {
+        let ms = 0;
+        try { ms = Number(fs.readFileSync(path.join(dir, "lock-delay-ms"), "utf8")); } catch { /* no delay */ }
+        if (ms > 0) { log("lock-probe-started"); await new Promise((r) => setTimeout(r, ms)); }
+        if (fs.existsSync(path.join(dir, "force-locked"))) return { locked: true, reason: "harness: forced" };
+        return realProbe(...args);
+      };
+      return p;
+    },
+  });
+}
+
 function killCurrentBrave() {
   const h = current;
   fs.writeFileSync(path.join(dir, "brave-alive"), "dead");
