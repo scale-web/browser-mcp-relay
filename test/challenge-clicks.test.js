@@ -5,13 +5,13 @@
 const test = require("node:test");
 const assert = require("node:assert");
 const fs = require("node:fs");
-const os = require("node:os");
 const path = require("node:path");
+const mkTmp = require("./helpers/tmp-dirs.js").tmpDirs(test.after); // temp folders made here, removed when the file is done
 const { spawnSync, spawn } = require("node:child_process");
 const { createClickCounter, FILE_NAME, LOCK_NAME, WINDOW_MS } = require("../src/challenge-clicks.js");
 
 const SRC = path.resolve(__dirname, "..", "src", "challenge-clicks.js");
-const root = () => fs.mkdtempSync(path.join(os.tmpdir(), "relay-clicks-"));
+const root = () => mkTmp("relay-clicks-");
 
 function claimInChild(dir, host) {
   const code = `const { createClickCounter } = require(${JSON.stringify(SRC)});

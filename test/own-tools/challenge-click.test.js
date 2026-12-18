@@ -7,9 +7,8 @@
 
 const test = require("node:test");
 const assert = require("node:assert");
-const fs = require("node:fs");
-const os = require("node:os");
 const path = require("node:path");
+const mkTmp = require("../helpers/tmp-dirs.js").tmpDirs(test.after); // temp folders made here, removed when the file is done
 const tool = require("../../src/own-tools/challenge-click.js");
 const { createClickCounter } = require("../../src/challenge-clicks.js");
 const { setActivePage, clearActivePage } = require("../../src/own-tools/_active-page.js");
@@ -31,7 +30,7 @@ function setup({ frames = [], box = { x: 100, y: 500, width: 300, height: 65 }, 
   globalThis.__relayBridge = { context };
   clearActivePage();
   setActivePage(page);
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-cclick-"));
+  const dir = mkTmp("relay-cclick-");
   const counter = createClickCounter({ root: dir });
   const spy = { claim: (h, l) => { order.push("claim"); return counter.claim(h, l); }, spent: counter.spent, count: counter.count };
   tool.configure({ counter: spy });

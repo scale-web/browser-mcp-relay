@@ -11,13 +11,13 @@
 const test = require("node:test");
 const assert = require("node:assert");
 const fs = require("node:fs");
-const os = require("node:os");
 const path = require("node:path");
+const mkTmp = require("./helpers/tmp-dirs.js").tmpDirs(test.after); // temp folders made here, removed when the file is done
 const pool = require("../src/pool-shared.js");
 const processShim = require("../src/process-shim.js");
 
 function tmpdir(prefix) {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return mkTmp(prefix);
 }
 
 // ───── port consts ─────

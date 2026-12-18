@@ -9,6 +9,7 @@ const assert = require("node:assert");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const mkTmp = require("./helpers/tmp-dirs.js").tmpDirs(test.after); // temp folders made here, removed when the file is done
 const { spawn, spawnSync } = require("node:child_process");
 const { REPO, isolated, SKIP_MSG } = require("./helpers/isolation.js");
 
@@ -61,7 +62,7 @@ function startStub({ mode = "", timings = "5,3,1.5", tools = null, env = {}, fak
     ...(toolsPath ? { FAKE_TOOLS: toolsPath } : {}),
     ...env,
   };
-  cwd = cwd || fs.mkdtempSync(path.join(os.tmpdir(), "pf-stub-cwd-"));
+  cwd = cwd || mkTmp("pf-stub-cwd-");
   let stubPath = stub;
   if (file) {
     stubPath = path.join(dir, "plainflags-stub.py");
@@ -575,7 +576,7 @@ const readEvents = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8"
 });
 
 test("event log: a single SIGTERM to a relay that ignores it logs a stop, then a tree-kill naming the descendants it SIGKILLed", OPTS, async () => {
-  const log = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "pf-ev-")), "events.log");
+  const log = path.join(mkTmp("pf-ev-"), "events.log");
   const s = startStub({ mode: "ignore-term", timings: "5,3,1", env: { PLAINFLAGS_STUB_EVENT_LOG: log } });
   try {
     await s.handshake();
@@ -593,7 +594,7 @@ test("event log: a single SIGTERM to a relay that ignores it logs a stop, then a
 });
 
 test("event log: Claude Code's shutdown logs a stop and a relay-only kill (others=0); an init timeout logs a tree-kill", OPTS, async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pf-ev-"));
+  const dir = mkTmp("pf-ev-");
   const log = path.join(dir, "a.log");
   const s = startStub({ mode: "slow-exit", env: { PLAINFLAGS_STUB_EVENT_LOG: log } });
   try {
@@ -617,9 +618,9 @@ test("event log: Claude Code's shutdown logs a stop and a relay-only kill (other
 });
 
 test("event log: a fake-relay run never writes the real log, and a log path outside the temp dir is ignored", OPTS, async () => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pf-ev-home-"));
+  const home = mkTmp("pf-ev-home-");
   const real = path.join(home, "Library", "Logs", "plainflags-stub.log");
-  const outDir = fs.mkdtempSync("/private/var/tmp/pf-ev-out-"); // writable and outside the temp dir: a broken guard WOULD write here
+  const outDir = mkTmp("pf-ev-out-", "/private/var/tmp"); // writable and outside the temp dir: a broken guard WOULD write here
   assert.ok(!fs.realpathSync(outDir).startsWith(fs.realpathSync(os.tmpdir()) + path.sep), "the outside dir is not under the temp dir");
   const outside = path.join(outDir, "events.log");
   for (const env of [{ HOME: home }, { HOME: home, PLAINFLAGS_STUB_EVENT_LOG: outside }]) {
@@ -638,7 +639,7 @@ test("event log: a fake-relay run never writes the real log, and a log path outs
 });
 
 test("event log: a FIFO at the log path never blocks a stop (the open is non-blocking; nothing is logged)", OPTS, async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pf-ev-"));
+  const dir = mkTmp("pf-ev-");
   const fifo = path.join(dir, "events.log");
   assert.strictEqual(spawnSync("mkfifo", [fifo]).status, 0, "mkfifo");
   const s = startStub({ mode: "ignore-term", timings: "5,3,1", env: { PLAINFLAGS_STUB_EVENT_LOG: fifo } });

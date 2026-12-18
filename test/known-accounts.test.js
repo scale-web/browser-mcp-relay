@@ -5,13 +5,13 @@
 const test = require("node:test");
 const assert = require("node:assert");
 const fs = require("node:fs");
-const os = require("node:os");
 const path = require("node:path");
+const mkTmp = require("./helpers/tmp-dirs.js").tmpDirs(test.after); // temp folders made here, removed when the file is done
 const ka = require("../src/known-accounts.js");
 const { createSigninLoader, SIGNIN_FILE } = require("../src/plainflags-signin.js");
 const { loadLocalConfig } = require("../src/local-config.js");
 
-function tmpdir() { return fs.mkdtempSync(path.join(os.tmpdir(), "relay-signin-")); }
+function tmpdir() { return mkTmp("relay-signin-"); }
 
 // ── the list ────────────────────────────────────────────────────────────────
 

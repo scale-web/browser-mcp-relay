@@ -8,6 +8,7 @@ const assert = require("node:assert");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const mkTmp = require("./helpers/tmp-dirs.js").tmpDirs(test.after); // temp folders made here, removed when the file is done
 const Module = require("node:module");
 const { spawnSync } = require("node:child_process");
 
@@ -18,7 +19,7 @@ const bridge = require("../src/cdp-bridge.js");
 const { applyLocalConfigToEnv, loadLocalConfig } = require("../src/local-config.js");
 
 const REPO = path.resolve(__dirname, "..");
-const tmp = (p) => fs.mkdtempSync(path.join(os.tmpdir(), p));
+const tmp = (p) => mkTmp(p);
 
 // ── the default relay is unchanged ──────────────────────────────────────────
 

@@ -8,8 +8,8 @@
 const test = require("node:test");
 const assert = require("node:assert");
 const fs = require("node:fs");
-const os = require("node:os");
 const path = require("node:path");
+const mkTmp = require("../helpers/tmp-dirs.js").tmpDirs(test.after); // temp folders made here, removed when the file is done
 const tool = require("../../src/own-tools/cf-cookies-clear.js");
 const { createSigninLoader } = require("../../src/plainflags-signin.js");
 const jarLib = require("../../src/cdp-cookies.js");
@@ -29,7 +29,7 @@ const JAR = () => [
 
 function setup(listed) {
   let jar = JAR();
-  const p = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "relay-cfclear-")), "plainflags-signin.json");
+  const p = path.join(mkTmp("relay-cfclear-"), "plainflags-signin.json");
   fs.writeFileSync(p, JSON.stringify({ accounts: listed }));
   const deletes = [];
   tool._resetDeps();
