@@ -653,6 +653,8 @@ async function main() {
     // An out-of-date Brave is closed here (only when no other call runs and the
     // lock is off), and a new one launched below.
     if (bridge) await relaunchIfBraveOutdated();
+    // Shutdown may have begun while the relaunch closed the old Brave: launch nothing after it.
+    if (relayShuttingDown) throw new Error("relay shutting down — not launching Brave");
     if (bridge) {
       // The guard's own CDP session died (Brave is still up): re-arm it before
       // anything else runs in this browser. Fail closed if it cannot be.

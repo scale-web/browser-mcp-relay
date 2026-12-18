@@ -288,3 +288,7 @@ test("buildRelayStatus: braveVersion + braveVersionMismatch next to braveAlive; 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("the version-relaunch backoff is 10 minutes in production (harness tests override it)", () => {
+  assert.strictEqual(bv.versionStuckBackoffMs(), 10 * 60_000);
+});

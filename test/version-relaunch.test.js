@@ -126,6 +126,8 @@ test("wiring: the relaunch closes the relay's OWN handle (forgetBrave + closeBra
   assert.match(src, /const r = await listExternalCdpClients\(\{ port, excludePids: cdpClientExcludePids\(\), timeoutMs: 3000 \}\);/, "the reaper uses the same exclusion list");
   assert.match(src, /if \(versionRelaunchPromise && \(await versionRelaunchPromise\) === false\) throw new Error\(versionClosePendingText\);\n(\s+\/\/[^\n]*\n)+\s+if \(bridge\) await relaunchIfBraveOutdated\(\);/,
     "ensureBrave waits for a relaunch in progress (and refuses if its old Brave has not exited) before its version check");
+  assert.match(src, /if \(bridge\) await relaunchIfBraveOutdated\(\);\n(\s+\/\/[^\n]*\n)*\s+if \(relayShuttingDown\) throw new Error\(/,
+    "a shutdown that began during the relaunch launches nothing after it");
 });
 
 test("unreadable versions (no brave-versions file: the real check on /fake/brave) → no flag, no relaunch", T, async () => {
