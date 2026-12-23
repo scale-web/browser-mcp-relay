@@ -67,7 +67,8 @@ test("two relays, one project: the first holds the BASE, the second runs on a CL
     assert.strictEqual(rec.sessionId, "sess-A");
     assert.strictEqual(lock.openFlock(base), null, "A holds the base flock");
     const side = JSON.parse(fs.readFileSync(path.join(base, ".mcp-relay-status.json"), "utf8"));
-    assert.deepStrictEqual(Object.keys(side).sort(), ["braveAlive", "bravePid", "braveVersion", "braveVersionMismatch", "cdpPort", "lane", "lastToolCallAt", "mode", "pid", "ppid", "sessionId", "v"].sort());
+    // ctlSocket / ctlRefused: the control socket (plan C, 2026-12-18), staged at start.
+    assert.deepStrictEqual(Object.keys(side).sort(), ["braveAlive", "bravePid", "braveVersion", "braveVersionMismatch", "cdpPort", "ctlRefused", "ctlSocket", "lane", "lastToolCallAt", "mode", "pid", "ppid", "sessionId", "v"].sort());
     assert.strictEqual(side.braveVersion, null, "no Brave: no version");
     assert.strictEqual(side.braveVersionMismatch, false);
     assert.strictEqual(side.mode, "base");
