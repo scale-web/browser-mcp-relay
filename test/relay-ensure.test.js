@@ -35,6 +35,8 @@ const go = (r) => tool(r, "navigation_go-to", { url: "about:blank" });
 const status = (r) => tool(r, "relay_status");
 const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
 const sidecarFile = (profileDir) => path.join(profileDir, ".mcp-relay-status.json");
+// The relay claims its profile at start, as before the lazy base (src/index.js).
+const EAGER_ENV = { BROWSER_RELAY_LAZY_BASE: "0" };
 
 /** Run the client; resolves { code, stdout, stderr }. */
 function client(args) {
@@ -82,7 +84,10 @@ test("before any tool call the relay writes NO status sidecar (initialize + tool
 });
 
 test("no Brave: ensure runs the relay's normal launch path and prints the port; the sidecar names a 0600 socket in a 0700 folder; the session is told; shutdown removes the socket", T, async () => {
-  const r = await startRelay({ idleMinutes: "0" });
+  // Eager claim (BROWSER_RELAY_LAZY_BASE=0): this test reads the status sidecar a
+  // relay_status writes before any launch, which a lazy-base relay (no profile
+  // yet) does not; the lazy-base cases are in test/lazy-base.test.js.
+  const r = await startRelay({ idleMinutes: "0", extraEnv: EAGER_ENV });
   try {
     await status(r);
     const side = sidecarOf(r.profileDir);
@@ -135,7 +140,10 @@ test("the reaper is held for the ensure's window (not the idle clock), then reap
   // 0.6 s idle window, 50 ms ticks; one hold "minute" = 1.5 s. The relay has
   // been idle since it started, so without the hold the first tick after the
   // ensure would reap.
-  const r = await startRelay({ idleMinutes: "0.01", files: { "reaper-tick-ms": "50", "ctl-minute-ms": "1500" } });
+  // Eager claim (BROWSER_RELAY_LAZY_BASE=0): this test reads the status sidecar a
+  // relay_status writes before any launch, which a lazy-base relay (no profile
+  // yet) does not; the lazy-base cases are in test/lazy-base.test.js.
+  const r = await startRelay({ idleMinutes: "0.01", files: { "reaper-tick-ms": "50", "ctl-minute-ms": "1500" }, extraEnv: EAGER_ENV });
   try {
     await status(r);
     await sleep(700);
@@ -201,7 +209,10 @@ test("plain-flags relay: no control socket; the sidecar and the client say why; 
 });
 
 test("a concurrent tool call and ensure share one launch: one Brave", T, async () => {
-  const r = await startRelay({ idleMinutes: "0", files: { "launch-delay-ms": "800" } });
+  // Eager claim (BROWSER_RELAY_LAZY_BASE=0): this test reads the status sidecar a
+  // relay_status writes before any launch, which a lazy-base relay (no profile
+  // yet) does not; the lazy-base cases are in test/lazy-base.test.js.
+  const r = await startRelay({ idleMinutes: "0", files: { "launch-delay-ms": "800" }, extraEnv: EAGER_ENV });
   try {
     await status(r);
     const [res, out] = await Promise.all([go(r), ensureVia(r)]);
@@ -215,7 +226,10 @@ test("a concurrent tool call and ensure share one launch: one Brave", T, async (
 });
 
 test("the relay refuses an ensure for a dir it does not own (a stale sidecar whose pid another relay now has)", T, async () => {
-  const r = await startRelay({ idleMinutes: "0" });
+  // Eager claim (BROWSER_RELAY_LAZY_BASE=0): this test reads the status sidecar a
+  // relay_status writes before any launch, which a lazy-base relay (no profile
+  // yet) does not; the lazy-base cases are in test/lazy-base.test.js.
+  const r = await startRelay({ idleMinutes: "0", extraEnv: EAGER_ENV });
   try {
     await status(r);
     const sock = sidecarOf(r.profileDir).ctlSocket;

@@ -842,6 +842,27 @@ function findBraveMainPid(dir, opts = {}) {
   return main ? main.pid : null;
 }
 
+/**
+ * Does ANY Brave process (main or helper) run on `dir`? true / false, or null
+ * when the process list could not be read. The lazy base release
+ * (src/index.js) gives the base profile away only on false: null counts as
+ * "a Brave may still be there" (fail closed), like refreshStaleClone's probe.
+ * Reads the process list only; never signals anything.
+ */
+function braveRunsOnDir(dir, opts = {}) {
+  const platform = opts._platform || process.platform;
+  const spawn = opts._spawnSync || spawnSync;
+  let probeOk = true;
+  const recorded = (...a) => {
+    const r = spawn(...a);
+    if (!r || r.error || r.status !== 0) probeOk = false;
+    return r;
+  };
+  const procs = processShim.listProcessesByCommand(braveNeedle(platform), { ...opts, _spawnSync: recorded });
+  if (!probeOk) return null;
+  return procs.some((p) => commandHasUserDataDir(p.command, dir));
+}
+
 // ───────────────── Inspector: state probe + Reap under the flock ─────────────
 
 /** "held" | "free" | "absent" for an inspector row, by THE predicate. Never
@@ -1121,6 +1142,7 @@ module.exports = {
   claimFreshClone,
   findAttachableBrave,
   findBraveMainPid,
+  braveRunsOnDir,
   extractDebugPort,
   probeDirState,
   reapDirUnderFlock,

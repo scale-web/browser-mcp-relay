@@ -3,7 +3,9 @@
  * browser-mcp-relay entrypoint.
  *
  * Lifecycle:
- *   1. Claim a pool slot via shared helpers (kernel flock + v2 record, cookie snapshot).
+ *   1. Claim a pool slot via shared helpers (kernel flock + v2 record, cookie snapshot)
+ *      — the default relay only at its first browser call, giving the BASE
+ *      back after an idle close (lazy base, 2026-12-23; see main()).
  *   2. Spawn upstream `browser-devtools-mcp` as a child with piped stdio.
  *   3. Wrap that child in an UpstreamClient (JSON-RPC over stdio).
  *   4. Run a RelayServer that:
@@ -39,7 +41,7 @@ const { UNREACHABLE_WS_ENDPOINT, readDevToolsActivePort, removeDevToolsActivePor
 const ctlSocket = require("./ctl-socket.js");
 const profileLock = require("./profile-lock.js");
 const { installMetaGuard, installWatchdog } = require("./meta-guard.js");
-const { StatusSidecar, buildRelayStatus, modeAnnouncement, readSidecar, SIDECAR_NAME } = require("./status-sidecar.js");
+const { StatusSidecar, buildRelayStatus, modeAnnouncement, readSidecar, SIDECAR_NAME, NO_PROFILE } = require("./status-sidecar.js");
 const { createVersionCheck, relaunchIfOutdated, waitForPidExit, versionStuckBackoffMs } = require("./brave-version.js");
 const { tools: ownTools } = require("./own-tools/index.js");
 const { reset: resetUpstreamSync } = require("./own-tools/_upstream-sync.js");
@@ -125,6 +127,29 @@ function resolveBdmcpEntry() {
   }
 }
 
+/**
+ * Lazy base (2026-12-23, ask as-ops/ask-6xzcxq; see main()): on for the
+ * default relay unless BROWSER_RELAY_LAZY_BASE is "0", "false" or "off" (env or
+ * local-config.json). Never for the plain-flags relay, nor for a temp-path
+ * project (BROWSER_RELAY_EPHEMERAL_POOL_DIR=1): those claim at start, as before.
+ */
+function lazyBaseEnabled({ plain, env }) {
+  if (plain) return false;
+  if (env.BROWSER_RELAY_EPHEMERAL_POOL_DIR === "1") return false;
+  const v = String(env.BROWSER_RELAY_LAZY_BASE ?? "").trim().toLowerCase();
+  return !(v === "0" || v === "false" || v === "off");
+}
+
+/** realpath of `d` (null for null). A dir not made yet resolves through its
+ *  nearest existing parent, so it compares equal to the realpath it will have. */
+function realOr(d) {
+  if (!d) return null;
+  const abs = path.resolve(d);
+  try { return fs.realpathSync(abs); } catch { /* not there yet */ }
+  const parent = path.dirname(abs);
+  return parent === abs ? abs : path.join(realOr(parent), path.basename(abs));
+}
+
 // MCP `instructions` sent at connect (spec v4 §1c). No BASE/CLONE claim here:
 // the text is not reliably re-sent after a reconnect, so the live answer is
 // relay_status, and every mode change is announced in a tool result.
@@ -175,91 +200,134 @@ async function main() {
     if (why) throw new Error(why);
   }
 
-  // 1. Claim slot — with retry (absorbs the reconnect race where the
+  // 1. Claim the profile — with retry (absorbs the reconnect race where the
   //    previous relay is mid-shutdown) and session-clone fallback (a second
   //    concurrent session in the same project gets its own ephemeral
   //    profile seeded from the base instead of dying with "pool exhausted").
-  const claim = await pool.claimSlotWithRetry();
-  const { dir, lock, role, release: releasePool, ephemeral, baseDir } = claim;
-  {
-    const why = folderCheck(dir);
-    if (why) {
-      try { releasePool(); } catch {}
-      if (claim.cleanup) { try { claim.cleanup(); } catch {} }
-      throw new Error(why);
-    }
-  }
-  if (testLaunchRequested(RELAY_ENV)) {
-    try { assertTestLaunchAllowed(dir); } catch (e) {
-      try { releasePool(); } catch {}
-      if (claim.cleanup) { try { claim.cleanup(); } catch {} }
-      throw e;
-    }
-  }
-  const mode = ephemeral ? (baseDir ? "clone" : "ephemeral") : "base";
-  const project = path.basename(baseDir || dir);
-  // Start sweep, this project only (spec v4 §1a): dead clones of this
-  // project's base. The clone path already swept inside claimSlotWithRetry.
-  if (!ephemeral) {
-    try { pool.gcSessionClones({ project }); } catch { /* best-effort */ }
-  }
-  // Slot index — a LABEL only (banner, registry) since spec v4 §1b: Brave
-  // gets an OS-assigned port, so the slot no longer selects one.
-  // Order of preference: explicit BROWSER_RELAY_POOL_SLOT env override
-  // (parsed as a positive integer), otherwise the position of the claimed
-  // dir in CONFIG.poolDirs (1-based). Ephemeral clones label themselves with
-  // the BASE dir's slot.
-  const slotSourceDir = ephemeral && baseDir ? baseDir : dir;
-  const computedSlotIdx = Math.max(1, pool.CONFIG.poolDirs.indexOf(slotSourceDir) + 1);
-  const slotOverrideRaw = RELAY_ENV.BROWSER_RELAY_POOL_SLOT;
-  const slotOverride = slotOverrideRaw ? parseInt(slotOverrideRaw, 10) : NaN;
-  const slotIdx = (Number.isFinite(slotOverride) && slotOverride > 0)
-    ? slotOverride
-    : computedSlotIdx;
-  const totalSlots = pool.CONFIG.poolDirs.length;
-  // Snapshot source: ephemeral clones seed from their busy BASE profile
-  // (the project's own logins — fresher than any wrapper-configured cookie
-  // source); regular claims use the configured cookieSourceProfile.
-  const src = ephemeral ? baseDir : pool.CONFIG.cookieSourceProfile;
-  const cookiesPath = src ? pool.findCookiesFile(src) : null;
-  const ageDays = cookiesPath ? pool.checkCookieAgeDays(cookiesPath) : null;
-  const ageStr = ageDays === null ? "?" : `${ageDays.toFixed(1)}d`;
-  process.stderr.write(
-    `[mcp-relay] slot=${slotIdx}/${totalSlots} role=${role} pid=${process.pid} cookieAge=${ageStr} dir=${dir} mode=${pool.CONFIG.standalone ? "standalone" : "pool"}${ephemeral ? (baseDir ? " (ephemeral session clone)" : " (ephemeral temp-project profile)") : ""}\n`,
-  );
-
-  // 2. Profile snapshot from source (skipped in standalone mode — sourceProfile is null).
+  //
+  //    Lazy base (2026-12-23, ask as-ops/ask-6xzcxq): the default relay does
+  //    NOT claim here. ensureBrave claims at the first browser call (a tool
+  //    call that needs Brave, or a control-socket ensure), and the idle reaper
+  //    gives the BASE back once it has closed this relay's Brave
+  //    (releaseIdleBase); the next browser call claims again — the base when no
+  //    other session holds it, else a clone. Measured 12-09..12-23: 71% of
+  //    relay starts landed on a clone, because the first session to start held
+  //    the base for days whether or not it ever opened a browser, and a
+  //    sign-in made in a clone is deleted with it. A clone, once claimed, is
+  //    kept for the relay's life, as before. The plain-flags relay, a temp-path
+  //    project (BROWSER_RELAY_EPHEMERAL_POOL_DIR=1) and
+  //    BROWSER_RELAY_LAZY_BASE=0 (env or local-config.json) claim here and
+  //    hold it for the relay's life, as before.
   const includeIndexedDB = RELAY_ENV.BROWSER_RELAY_SNAPSHOT_INDEXEDDB === "true";
+  // The project's base profile dir (the clone fallback's base too).
+  const homeDir = pool.pickDirCandidates(pool.CONFIG, process.env.BROWSER_MCP_ROLE || undefined)[0] || null;
+  const lazyBase = lazyBaseEnabled({ plain, env: RELAY_ENV }) && !!homeDir;
+  // The current claim and what it decides (null / NO_PROFILE while a lazy
+  // relay holds none). Read through these bindings, never copied: they change
+  // at a lazy claim and at a base release.
+  let claim = null;
+  let dir = null;
+  let releasePool = () => {};
+  let ephemeral = false;
+  let baseDir = null;
+  let mode = NO_PROFILE;
+  let project = homeDir ? path.basename(homeDir) : null;
   // A clone's snapshot time: ensureBrave re-seeds the clone from its base
   // before launching a new Brave on it once this is older than the limit
   // (pool-shared refreshStaleClone; the relay can outlive many Braves).
   let cloneSnapshotAt = Date.now();
-  if (src && fs.existsSync(src)) {
-    if (!ephemeral && ageDays !== null && ageDays > pool.CONFIG.cookieFreshnessWarnDays) {
-      process.stderr.write(
-        `[mcp-relay] WARNING: cookie source ${path.basename(src)} is ${ageDays.toFixed(1)} days old (threshold ${pool.CONFIG.cookieFreshnessWarnDays}d). Refresh by launching the dedicated cookie-source MCP and logging into the sites you need.\n`,
-      );
-    }
-    // Plain-flags: a clone seeds only from the plain-flags base, never its
-    // Login Data* (§5.6 (4), review r8 #3); a regular claim has no source.
-    const copied = pool.snapshotCookiesFrom(src, dir, { excludeLoginData: plain });
-    process.stderr.write(`[mcp-relay] snapshotted ${copied}/${pool.SNAPSHOT_FILES.length} profile files from ${path.basename(src)}\n`);
+  // A regular (base) claim is seeded from the configured cookie source once per
+  // relay, at its first claim — never again at a re-claim after a lazy release,
+  // which would overwrite sign-ins made in the base since.
+  let cookieSourceSeeded = false;
 
-    // Directory snapshots (Local Storage, Session Storage, optional IndexedDB).
-    // Many SPAs store auth tokens in localStorage rather than cookies, so this
-    // is what makes Discord/Slack/Linear/Notion/Mercury sessions work.
-    const dirRes = pool.snapshotDirsFrom(src, dir, { includeIndexedDB });
-    if (dirRes.total > 0) {
-      process.stderr.write(
-        `[mcp-relay] snapshotted ${dirRes.copied}/${dirRes.total} storage dirs ` +
-        `(${(dirRes.bytes / 1024 / 1024).toFixed(1)}MB) in ${dirRes.elapsedMs}ms from ${path.basename(src)}\n`,
-      );
+  /** Claim a profile (pool.claimSlotWithRetry) and seed it: the start-up claim
+   *  of an eager relay, or a lazy relay's claim from ensureBrave. */
+  async function claimProfile() {
+    const c = await pool.claimSlotWithRetry();
+    {
+      const why = folderCheck(c.dir);
+      if (why) {
+        try { c.release(); } catch {}
+        if (c.cleanup) { try { c.cleanup(); } catch {} }
+        throw new Error(why);
+      }
     }
-  } else if (src) {
-    process.stderr.write(`[mcp-relay] cookie source ${src} missing — fresh login wall expected\n`);
+    if (testLaunchRequested(RELAY_ENV)) {
+      try { assertTestLaunchAllowed(c.dir); } catch (e) {
+        try { c.release(); } catch {}
+        if (c.cleanup) { try { c.cleanup(); } catch {} }
+        throw e;
+      }
+    }
+    claim = c;
+    ({ dir, release: releasePool, ephemeral, baseDir } = c);
+    const { role } = c;
+    mode = ephemeral ? (baseDir ? "clone" : "ephemeral") : "base";
+    project = path.basename(baseDir || dir);
+    // Start sweep, this project only (spec v4 §1a): dead clones of this
+    // project's base. The clone path already swept inside claimSlotWithRetry.
+    if (!ephemeral) {
+      try { pool.gcSessionClones({ project }); } catch { /* best-effort */ }
+    }
+    // Slot index — a LABEL only (banner, registry) since spec v4 §1b: Brave
+    // gets an OS-assigned port, so the slot no longer selects one.
+    // Order of preference: explicit BROWSER_RELAY_POOL_SLOT env override
+    // (parsed as a positive integer), otherwise the position of the claimed
+    // dir in CONFIG.poolDirs (1-based). Ephemeral clones label themselves with
+    // the BASE dir's slot.
+    const slotSourceDir = ephemeral && baseDir ? baseDir : dir;
+    const computedSlotIdx = Math.max(1, pool.CONFIG.poolDirs.indexOf(slotSourceDir) + 1);
+    const slotOverrideRaw = RELAY_ENV.BROWSER_RELAY_POOL_SLOT;
+    const slotOverride = slotOverrideRaw ? parseInt(slotOverrideRaw, 10) : NaN;
+    const slotIdx = (Number.isFinite(slotOverride) && slotOverride > 0)
+      ? slotOverride
+      : computedSlotIdx;
+    const totalSlots = pool.CONFIG.poolDirs.length;
+    // Snapshot source: ephemeral clones seed from their busy BASE profile
+    // (the project's own logins — fresher than any wrapper-configured cookie
+    // source); regular claims use the configured cookieSourceProfile.
+    const src = ephemeral ? baseDir : pool.CONFIG.cookieSourceProfile;
+    const cookiesPath = src ? pool.findCookiesFile(src) : null;
+    const ageDays = cookiesPath ? pool.checkCookieAgeDays(cookiesPath) : null;
+    const ageStr = ageDays === null ? "?" : `${ageDays.toFixed(1)}d`;
+    process.stderr.write(
+      `[mcp-relay] slot=${slotIdx}/${totalSlots} role=${role} pid=${process.pid} cookieAge=${ageStr} dir=${dir} mode=${pool.CONFIG.standalone ? "standalone" : "pool"}${ephemeral ? (baseDir ? " (ephemeral session clone)" : " (ephemeral temp-project profile)") : ""}\n`,
+    );
+
+    // 2. Profile snapshot from source (skipped in standalone mode — sourceProfile is null).
+    cloneSnapshotAt = Date.now();
+    const seed = !!src && (ephemeral || !cookieSourceSeeded);
+    if (!ephemeral) cookieSourceSeeded = true;
+    if (seed && fs.existsSync(src)) {
+      if (!ephemeral && ageDays !== null && ageDays > pool.CONFIG.cookieFreshnessWarnDays) {
+        process.stderr.write(
+          `[mcp-relay] WARNING: cookie source ${path.basename(src)} is ${ageDays.toFixed(1)} days old (threshold ${pool.CONFIG.cookieFreshnessWarnDays}d). Refresh by launching the dedicated cookie-source MCP and logging into the sites you need.\n`,
+        );
+      }
+      // Plain-flags: a clone seeds only from the plain-flags base, never its
+      // Login Data* (§5.6 (4), review r8 #3); a regular claim has no source.
+      const copied = pool.snapshotCookiesFrom(src, dir, { excludeLoginData: plain });
+      process.stderr.write(`[mcp-relay] snapshotted ${copied}/${pool.SNAPSHOT_FILES.length} profile files from ${path.basename(src)}\n`);
+
+      // Directory snapshots (Local Storage, Session Storage, optional IndexedDB).
+      // Many SPAs store auth tokens in localStorage rather than cookies, so this
+      // is what makes Discord/Slack/Linear/Notion/Mercury sessions work.
+      const dirRes = pool.snapshotDirsFrom(src, dir, { includeIndexedDB });
+      if (dirRes.total > 0) {
+        process.stderr.write(
+          `[mcp-relay] snapshotted ${dirRes.copied}/${dirRes.total} storage dirs ` +
+          `(${(dirRes.bytes / 1024 / 1024).toFixed(1)}MB) in ${dirRes.elapsedMs}ms from ${path.basename(src)}\n`,
+        );
+      }
+    } else if (seed) {
+      process.stderr.write(`[mcp-relay] cookie source ${src} missing — fresh login wall expected\n`);
+    }
+    // (In standalone mode, no cookie source is configured. The relay's
+    // .browser-data dir is its own session — first-run will hit login walls.)
   }
-  // (In standalone mode, no cookie source is configured. The relay's
-  // .browser-data dir is its own session — first-run will hit login walls.)
+  if (!lazyBase) await claimProfile();
+  else process.stderr.write(`[mcp-relay] lazy base: no profile claimed at start; the first browser call claims ${homeDir} (or a session clone, if another session holds it then)\n`);
 
   // 2c. Load credential vault. OFF by default; opt in via BROWSER_RELAY_VAULT_FILES.
   // Empty vault → autofill is a no-op. Logged with counts only, never values.
@@ -537,7 +605,9 @@ async function main() {
     const out = [];
     // Plain-flags: the mode on every tool result (spec v8 §5.6).
     if (plain) out.push(plainflagsMode.MODE_LINE);
-    if (announcedMode !== mode) {
+    // A lazy relay that holds no profile yet (or gave the base back) has no
+    // mode to announce; its next claim is announced when it differs.
+    if (announcedMode !== mode && mode !== NO_PROFILE) {
       out.push(modeAnnouncement(mode, project));
       announcedMode = mode;
     }
@@ -606,7 +676,7 @@ async function main() {
    *  double-claim by a pre-change relay. Log it and surface it; never
    *  overwrite it (overwriting makes both relays believe they own the dir). */
   function checkRecordConflict() {
-    if (relayShuttingDown || !claim.meta) return;
+    if (relayShuttingDown || !claim || !claim.meta) return;
     let rec;
     try { rec = profileLock.readRecord(dir); } catch { return; }
     if (rec.kind !== "ok" || rec.meta.pid === process.pid) return;
@@ -682,6 +752,14 @@ async function main() {
     let launchNotice = null;
     if (!braveLaunchPromise) {
       braveLaunchPromise = (async () => {
+        // Lazy base: the first browser call claims the profile, as does the
+        // first one after an idle release (main(), step 1). Inside this one
+        // launch promise, so concurrent calls share one claim.
+        if (!claim) {
+          await claimProfile();
+          noteLazyClaim();
+          if (relayShuttingDown) throw new Error("relay shutting down — not launching Brave");
+        }
         // ATTACH-FIRST (2026-07-06): if a live Brave already holds OUR
         // profile dir with a PROVEN CDP endpoint (previous relay died
         // uncleanly, or an attached-mode relay disconnected on shutdown),
@@ -786,7 +864,7 @@ async function main() {
         if (relayShuttingDown) {
           process.stderr.write(`[mcp-relay] shutdown began during Brave ${launched.attached ? "attach" : "launch"} — closing it\n`);
           if (launched.attached) await closeBrave(launched);
-          else if (claim.cleanup) await closeBraveHard(launched);
+          else if (claim && claim.cleanup) await closeBraveHard(launched);
           else await closeBrave(launched);
           throw new Error("relay shutting down — Brave closed");
         }
@@ -1121,7 +1199,7 @@ async function main() {
   // reason, and a failed lsof once, per idle period — activity starts a new one.
   let lastOverlapHold = null;
   let overlapLsofFailLogged = false;
-  function bumpActivity() { lastActivityAt = Date.now(); lastOverlapHold = null; overlapLsofFailLogged = false; }
+  function bumpActivity() { lastActivityAt = Date.now(); lastOverlapHold = null; overlapLsofFailLogged = false; baseKeptLogged = null; }
 
   let reapLogFile = null;
   try { reapLogFile = path.join(pool.userCacheRoot(), REAP_LOG_NAME); } catch { /* no log */ }
@@ -1134,6 +1212,87 @@ async function main() {
   // the sidecar at once rather than on its next periodic write.
   function endReapHold(reason) {
     if (reapLog.release(reason)) sidecar.update({ reapHeldBy: null }, { force: true });
+  }
+
+  // -- Lazy base: claim bookkeeping and the idle release (main(), step 1) --
+  // Why the last release attempt kept the base (logged once per idle period).
+  let baseKeptLogged = null;
+  // Claims and releases, one JSON line each (names and counts only), in a log
+  // of their own: <cache root>/profile-claims.log (0600, rotated like
+  // reap-events.log). Lazy claims happen after start, so Claude Code's MCP log
+  // (which keeps only start-up stderr) no longer shows base vs clone.
+  let claimLogFile = null;
+  try { claimLogFile = path.join(cacheRoot, "profile-claims.log"); } catch { /* no log */ }
+  const claimLog = new ReapLog({ file: claimLogFile, slug: project });
+
+  /** Name (home: the base dir, realpath) or stop naming (null) this relay's
+   *  project base in its ctl .home file. Never fatal. */
+  function noteCtlHome(home) {
+    if (!ctl) return;
+    try { ctl.setHome(home); } catch (e) {
+      process.stderr.write(`[mcp-relay] lazy base: could not ${home ? "write" : "remove"} the control socket's .home file: ${e.message}\n`);
+    }
+  }
+
+  /** After a lazy claim (ensureBrave): the sidecar moves to the claimed dir,
+   *  the control socket's identity follows, and the claim is logged to
+   *  profile-claims.log, where base vs clone can be counted from disk. */
+  function noteLazyClaim() {
+    sidecar.setDir(dir, mode);
+    ownDirReal = realOr(dir);
+    noteCtlHome(null);
+    claimLog.write("lazy-claim", { mode });
+  }
+
+  /**
+   * Lazy base: give the BASE profile back — only once nothing of this relay
+   * uses it: no Brave handle, no launch or version relaunch in flight, no call
+   * running, not shutting down, and the process list (read, never signalled)
+   * shows NO Brave on the dir; an unreadable list keeps it (fail closed). The
+   * order is shutdown's: Brave is closed first, the claim released last
+   * (record, then flock), so a peer never claims a dir a Brave still has open.
+   * A clone is never given back (its sign-ins would go with it).
+   * Returns true when released.
+   */
+  function releaseIdleBase(reason) {
+    if (!lazyBase || !claim || mode !== "base") return false;
+    if (relayShuttingDown || bridge || braveLaunchPromise || versionRelaunchPromise || inFlightRequests > 0) return false;
+    const onDir = pool.braveRunsOnDir(dir);
+    if (onDir !== false) {
+      const why = onDir === null ? "the process list could not be read" : "a Brave still runs on it";
+      if (baseKeptLogged !== why) {
+        baseKeptLogged = why;
+        claimLog.write("base-kept", { reason: onDir === null ? "ps-failed" : "brave-on-dir" });
+        process.stderr.write(`[mcp-relay] lazy base: keeping the base profile for now (${why}); trying again at the next idle tick\n`);
+      }
+      return false;
+    }
+    const was = dir;
+    sidecar.setDir(null, NO_PROFILE);
+    try { releasePool(); } catch (e) {
+      process.stderr.write(`[mcp-relay] lazy base: releasing ${was} failed (${e.message}); treating it as released — the kernel lock goes with the fd\n`);
+    }
+    claim = null;
+    dir = null;
+    releasePool = () => {};
+    ephemeral = false;
+    baseDir = null;
+    mode = NO_PROFILE;
+    ownDirReal = null;
+    noteCtlHome(realOr(homeDir));
+    claimLog.write("base-released", { reason, idleS: idleSeconds() });
+    process.stderr.write(`[mcp-relay] lazy base: gave back the base profile ${was} (${reason}); the next browser call claims it again unless another session holds it then\n`);
+    return true;
+  }
+
+  /** The reaper's no-Brave path: an idle base claim with no Brave handle (Brave
+   *  died or was quit, or an earlier close timed out) — released after one full
+   *  idle window, unless the keep-alive file is fresh. */
+  function releaseIdleBaseIfDue(idleMs) {
+    if (!lazyBase || !claim || mode !== "base") return;
+    if (Date.now() - lastActivityAt < idleMs) return;
+    if (freshKeepaliveAgeMs(dir, idleMs) !== null) return;
+    releaseIdleBase("idle, no Brave");
   }
 
   let cdpClientCheckFailureLogged = false;
@@ -1298,7 +1457,7 @@ async function main() {
       if (inFlightRequests > 0) return;
       if (Date.now() < ensureHoldUntil) return;
       if (Date.now() - lastActivityAt < (overlapMs || idleMs)) return;
-      if (!bridge && !upstreamChild) return;
+      if (!bridge && !upstreamChild) { releaseIdleBaseIfDue(idleMs); return; }
       reapCheckRunning = true;
       let overlap = null;
       let overlapPath = false;
@@ -1347,6 +1506,10 @@ async function main() {
         const r = await withTimeout(idleReapBrave(), BRAVE_CLOSE_CAP_MS, "idleReapBrave");
         if (r.status === "timeout") {
           process.stderr.write(`[mcp-relay] idle Brave reap timed out — orphan will be reaped pre-launch\n`);
+        } else if (r.status === "ok") {
+          // Lazy base: Brave is closed — give the base back (it re-checks that
+          // no Brave runs on it; a call that arrived meanwhile keeps it).
+          releaseIdleBase(overlap ? "idle close, overlap window" : "idle close");
         }
       } catch (e) {
         process.stderr.write(`[mcp-relay] idle Brave reap failed: ${e.message}\n`);
@@ -1381,6 +1544,7 @@ async function main() {
     dir,
     baseDir,
     mode,
+    homeDir,
     clonesRoot: pool.sessionClonesRoot(),
     cloneBelongsTo: pool.cloneBelongsTo,
     metaGuard: bridge ? (bridge.metaGuard && bridge.metaGuard.alive() ? "active" : "down (re-armed on the next browser call)") : "not installed yet (no Brave)",
@@ -1453,8 +1617,9 @@ async function main() {
   // relay to start its Brave now and gets the CDP port. The default relay
   // only; the plain-flags relay refuses (startCtlSocket throws) and says so in
   // its sidecar. A failure to open it is logged and changes nothing else.
-  let ownDirReal = dir;
-  try { ownDirReal = fs.realpathSync(dir); } catch { /* keep as claimed */ }
+  // Lazy base: null while this relay holds no profile; noteLazyClaim and
+  // releaseIdleBase keep it current.
+  let ownDirReal = dir ? realOr(dir) : null;
   /**
    * One `ensure`: the same ensureBrave() a tool call runs (attach-first, clone
    * refresh, version check, guards, sidecar), counted as an in-flight call
@@ -1476,7 +1641,11 @@ async function main() {
     inFlightRequests++;
     try {
       if (relayShuttingDown) { reason = "shutting-down"; throw new Error("relay shutting down"); }
-      if (want !== ownDirReal) { reason = "wrong-dir"; throw new Error("this relay does not own that profile dir"); }
+      // Lazy base: a relay that holds no profile takes an ensure for its
+      // project's base dir (named in its ctl .home file), and claims as a tool
+      // call would — the base if free, else a clone, whose port it returns.
+      const idleHome = lazyBase && !claim && want === realOr(homeDir);
+      if (want !== ownDirReal && !idleHome) { reason = "wrong-dir"; throw new Error("this relay does not own that profile dir"); }
       const call = {};
       let b;
       try { b = await ensureBrave(call); } catch (e) { reason = "launch-failed"; throw e; }
@@ -1518,6 +1687,8 @@ async function main() {
     // relay's first real write trigger (status-sidecar.js stage()).
     sidecar.stage({ ctlSocket: ctl.path, ctlRefused: null });
     process.stderr.write(`[mcp-relay] control socket at ${ctl.path} (ensure only; scripts/relay-ensure.js)\n`);
+    // Lazy base: no profile yet, so scripts find this relay by its .home file.
+    if (lazyBase && !claim) noteCtlHome(realOr(homeDir));
   } catch (e) {
     sidecar.stage({ ctlSocket: null, ctlRefused: e.message });
     if (!plain) process.stderr.write(`[mcp-relay] control socket not opened: ${e.message}\n`);
@@ -1644,7 +1815,7 @@ async function main() {
     if (ctl) { try { ctl.close(); } catch { /* best-effort */ } }
     try { sidecar.remove(); } catch {}
     try { releasePool(); } catch {}
-    if (claim.cleanup) { try { claim.cleanup(); } catch { /* GC will get it */ } }
+    if (claim && claim.cleanup) { try { claim.cleanup(); } catch { /* GC will get it */ } }
   }
 
   function shutdownSync() {
@@ -1657,7 +1828,7 @@ async function main() {
     relayShuttingDown = true;
     if (upstreamClient) { try { upstreamClient.close(); } catch {} }
     killUpstreamTree();
-    if (bridge) { (claim.cleanup ? closeBraveHard(bridge) : closeBrave(bridge)).catch(() => {}); }
+    if (bridge) { (claim && claim.cleanup ? closeBraveHard(bridge) : closeBrave(bridge)).catch(() => {}); }
     if (inspectorHandle) { inspectorHandle.close().catch(() => {}); }
     releaseClaim();
   }
@@ -1688,7 +1859,7 @@ async function main() {
       const tasks = [];
       if (bridge) {
         const b = bridge;
-        tasks.push(withTimeout(claim.cleanup ? closeBraveHard(b) : closeBrave(b), 8000, "closeBrave"));
+        tasks.push(withTimeout(claim && claim.cleanup ? closeBraveHard(b) : closeBrave(b), 8000, "closeBrave"));
         if (b.metaGuard) { try { b.metaGuard.close(); } catch {} }
         if (b.signinGuard) { try { b.signinGuard.close(); } catch {} }
       }

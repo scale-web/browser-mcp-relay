@@ -468,18 +468,34 @@ test("§1c: the first tool result carries the mode as a separate LEADING text it
   }
 });
 
-test("§1c: relay_status (needsBrave:false) answers without launching Brave", T, async () => {
+test("§1c: relay_status (needsBrave:false) answers without launching Brave — or claiming: a lazy-base relay says it holds no profile yet", T, async () => {
   const r = await startRelay();
   try {
     const res = await r.request("tools/call", { name: "relay_status", arguments: {} });
     const body = JSON.parse(res.content[res.content.length - 1].text);
-    assert.strictEqual(body.mode, "base");
+    assert.strictEqual(body.mode, "none", "lazy base: nothing claimed before the first browser call");
+    assert.strictEqual(body.dir, null);
+    assert.strictEqual(body.base.dir, path.join(r.dir, "profile"), "names the base it would claim");
+    assert.match(body.note, /holds no browser profile right now/);
     assert.strictEqual(body.braveAlive, false);
     assert.deepStrictEqual(r.braveLaunches(), [], "relay_status must not launch Brave");
+    assert.doesNotMatch(r.stderr(), /HARNESS claim\b/, "relay_status must not claim a profile");
+    assert.ok(res.content.every((c) => !/Browser profile:/.test(c.text)), "no mode is announced before a claim");
     const list = await r.request("tools/list", {});
     assert.ok(list.tools.some((t) => t.name === "relay_status"), "relay_status is listed (no name collision)");
   } finally {
     await r.stop();
+  }
+  // BROWSER_RELAY_LAZY_BASE=0: claimed at start, as before.
+  const eager = await startRelay({ extraEnv: { BROWSER_RELAY_LAZY_BASE: "0" } });
+  try {
+    const res = await eager.request("tools/call", { name: "relay_status", arguments: {} });
+    const body = JSON.parse(res.content[res.content.length - 1].text);
+    assert.strictEqual(body.mode, "base");
+    assert.strictEqual(body.braveAlive, false);
+    assert.deepStrictEqual(eager.braveLaunches(), [], "relay_status must not launch Brave");
+  } finally {
+    await eager.stop();
   }
 });
 
@@ -624,7 +640,8 @@ test("clone refresh: a CLONE relay checks its clone before EVERY Brave launch, c
     assert.strictEqual(field(checks[0], "baseDir"), path.join(r.dir, "profile"));
     assert.strictEqual(field(checks[0], "maxAgeMs"), String(5 * 3_600_000), "the limit comes from the relay env (local-config overlay)");
     const first = Number(field(checks[0], "snapshotAt"));
-    assert.ok(first <= t0 && first > t0 - 60_000, "first launch: the start snapshot's time");
+    // Lazy base: the clone is claimed and seeded at this first call, after t0.
+    assert.ok(first >= t0 && first <= Date.now(), "first launch: the claim's snapshot time");
     assert.strictEqual(field(checks[1], "snapshotAt"), "12345", "a refresh's new snapshot time is used next time");
     // Each check comes BEFORE its launch (no Brave runs on the clone yet).
     const idx = (re, from = 0) => lines.findIndex((l, i) => i >= from && re.test(l));
