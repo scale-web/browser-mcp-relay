@@ -177,6 +177,7 @@ test("release on idle close: once the reaper has closed its Brave the holder giv
     assert.strictEqual(ra.res.isError, undefined, ra.text);
     assert.ok(ra.notices.some((t) => /CLONE of "lazyproj"/.test(t)), ra.notices.join("\n"));
     assert.ok(ra.notices.some((t) => /gave the base back .*reconnect this relay \(\/mcp\)/.test(t)), `says how to get the base again: ${ra.notices.join("\n")}`);
+    assert.ok(ra.notices.some((t) => /Reconnecting ends this clone: sign-ins made only in it are lost/.test(t)), `warns what a reconnect costs: ${ra.notices.join("\n")}`);
     assert.strictEqual((await status(a)).mode, "clone");
     assert.strictEqual(recordPid(h.base), b.child.pid);
   } finally {

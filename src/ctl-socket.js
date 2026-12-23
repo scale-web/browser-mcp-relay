@@ -23,8 +23,12 @@
 // relay must never hand out THAT relay's Brave). `holdMinutes` (optional,
 // HOLD_MIN..HOLD_MAX, default HOLD_DEFAULT) is how long the idle reaper leaves
 // this Brave alone after the ensure — a bounded hold, not a keep-alive. Any
-// other key, op or value is refused. Reply: {"ok":true,"cdpPort":N} (the port
-// is on 127.0.0.1) or {"ok":false,"error":"…"}. One request runs at a time;
+// other key, op or value is refused. Reply:
+// {"ok":true,"cdpPort":N,"dir":"<the profile this Brave runs on, realpath>",
+// "mode":"base"|"clone"} (the port is on 127.0.0.1; dir/mode added 2026-12-23
+// for the lazy base, where a relay asked for its base may have claimed a clone
+// — an onEnsure handler that returns a bare port number still gets the old
+// {"ok":true,"cdpPort":N}) or {"ok":false,"error":"…"}. One request runs at a time;
 // another gets {"ok":false,"error":"busy"} (the client retries).
 //
 // The plain-flags relay never opens one (startCtlSocket throws): CDP from

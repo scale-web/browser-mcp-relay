@@ -236,7 +236,8 @@ function buildRelayStatus({ self, dir, baseDir, mode, homeDir = null, clonesRoot
 const LOST_BASE_NOTE =
   " This session gave the base back when its browser was closed for being idle, and another session took it; this " +
   "clone is kept for the rest of the session. To get the base again: once that session's browser has been idle-closed " +
-  "(or the session ends), reconnect this relay (/mcp) — its next browser call claims the base.";
+  "(or the session ends), reconnect this relay (/mcp) — its next browser call claims the base. Reconnecting ends this " +
+  "clone: sign-ins made only in it are lost, so finish any work that depends on them first.";
 
 /** The leading text item announced on a mode change. `lostBase`: this relay
  *  held the base earlier and gave it back on an idle close (lazy base). */

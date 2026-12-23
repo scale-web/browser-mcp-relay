@@ -33,6 +33,10 @@ const LOCAL_CONFIG_PATH = path.join(REPO_ROOT, "local-config.json");
 let cached = null; // { value, mtimeMs } | null
 let cacheKey = null;
 
+// Keys that are on/off switches: an unquoted false / 0 / true / 1 is taken as
+// "0" / "1" (other keys keep ignoring non-string values).
+const BOOLEAN_KEYS = new Set(["BROWSER_RELAY_LAZY_BASE"]);
+
 /**
  * Load local-config.json if it exists. Returns an object with only the
  * meaningful (non-empty, non-doc) keys. Lines beginning with `_` (e.g.
@@ -44,10 +48,6 @@ let cacheKey = null;
  * @param {boolean} [opts.refresh] — bypass cache
  * @returns {Record<string, string>} — possibly empty
  */
-// Keys that are on/off switches: an unquoted false / 0 / true / 1 is taken as
-// "0" / "1" (other keys keep ignoring non-string values).
-const BOOLEAN_KEYS = new Set(["BROWSER_RELAY_LAZY_BASE"]);
-
 function loadLocalConfig(opts = {}) {
   const filePath = opts.path || LOCAL_CONFIG_PATH;
 
