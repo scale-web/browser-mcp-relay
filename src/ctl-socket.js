@@ -172,7 +172,8 @@ function writeHome(cacheRoot, home, pid = process.pid) {
 
 /**
  * Listen on <cacheRoot>/ctl/<pid>.sock. Resolves { path, close() }.
- * onEnsure({ dir, holdMinutes }) resolves the CDP port or throws (its message
+ * onEnsure({ dir, holdMinutes }) resolves the CDP port (or { port, dir, mode },
+ * passed on in the reply as cdpPort, dir, mode) or throws (its message
  * is the reply's error). It is never given anything else from the caller.
  */
 async function startCtlSocket({ cacheRoot, plain, onEnsure, pid = process.pid, log = () => {} }) {
@@ -216,9 +217,12 @@ async function startCtlSocket({ cacheRoot, plain, onEnsure, pid = process.pid, l
       if (busy) { reply({ ok: false, error: "busy" }); return; }
       busy = true;
       try {
-        const port = await onEnsure({ dir: req.dir, holdMinutes: req.holdMinutes });
+        // A number (the port), or { port, dir, mode }: the profile the ensure
+        // ended up on (lazy base: a relay with no profile may claim a clone).
+        const res = await onEnsure({ dir: req.dir, holdMinutes: req.holdMinutes });
+        const port = res && typeof res === "object" ? res.port : res;
         if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("no CDP port");
-        reply({ ok: true, cdpPort: port });
+        reply({ ok: true, cdpPort: port, ...(res && typeof res === "object" && res.dir ? { dir: res.dir, mode: res.mode } : {}) });
       } catch (e) {
         reply({ ok: false, error: String((e && e.message) || e).slice(0, 500) });
       } finally {

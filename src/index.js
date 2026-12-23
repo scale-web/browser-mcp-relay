@@ -608,7 +608,7 @@ async function main() {
     // A lazy relay that holds no profile yet (or gave the base back) has no
     // mode to announce; its next claim is announced when it differs.
     if (announcedMode !== mode && mode !== NO_PROFILE) {
-      out.push(modeAnnouncement(mode, project));
+      out.push(modeAnnouncement(mode, project, { lostBase: lostBase && mode === "clone" }));
       announcedMode = mode;
     }
     out.push(...pendingNotices.splice(0));
@@ -1219,6 +1219,8 @@ async function main() {
   let baseKeptLogged = null;
   // Idle closes of this relay's Brave still running (idleReapBrave).
   let idleClosesRunning = 0;
+  // This relay gave the base back once (its CLONE announcement says how to get it again).
+  let lostBase = false;
   // Claims and releases, one JSON line each (names and counts only), in a log
   // of their own: <cache root>/profile-claims.log (0600, rotated like
   // reap-events.log). Lazy claims happen after start, so Claude Code's MCP log
@@ -1281,6 +1283,7 @@ async function main() {
     baseDir = null;
     mode = NO_PROFILE;
     ownDirReal = null;
+    lostBase = true;
     noteCtlHome(realOr(homeDir));
     claimLog.write("base-released", { reason, idleS: idleSeconds() });
     process.stderr.write(`[mcp-relay] lazy base: gave back the base profile ${was} (${reason}); the next browser call claims it again unless another session holds it then\n`);
@@ -1677,7 +1680,9 @@ async function main() {
         holdGranted = true;
       }
       result = b.port;
-      return result;
+      // The profile this Brave runs on: a lazy relay asked for its base may
+      // have claimed a clone (another session took the base meanwhile).
+      return { port: result, dir: ownDirReal, mode };
     } finally {
       inFlightRequests--;
       reapLog.write("ctl-ensure", { ok: result !== null, launched, holdMinutes, ...(holdGranted !== null ? { holdGranted } : {}), ...(reason ? { reason } : {}) });
@@ -1945,4 +1950,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { main, attachWithCleanupOnError };
+module.exports = { main, attachWithCleanupOnError, lazyBaseEnabled };

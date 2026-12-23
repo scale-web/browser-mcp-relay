@@ -233,13 +233,19 @@ function buildRelayStatus({ self, dir, baseDir, mode, homeDir = null, clonesRoot
   return out;
 }
 
-/** The leading text item announced on a mode change. */
-function modeAnnouncement(mode, project) {
+const LOST_BASE_NOTE =
+  " This session gave the base back when its browser was closed for being idle, and another session took it; this " +
+  "clone is kept for the rest of the session. To get the base again: once that session's browser has been idle-closed " +
+  "(or the session ends), reconnect this relay (/mcp) — its next browser call claims the base.";
+
+/** The leading text item announced on a mode change. `lostBase`: this relay
+ *  held the base earlier and gave it back on an idle close (lazy base). */
+function modeAnnouncement(mode, project, { lostBase = false } = {}) {
   if (mode === "base") {
     return `[browser-mcp-relay] Browser profile: BASE profile "${project}" — logins persist across sessions. Call relay_status for details.`;
   }
   if (mode === "clone") {
-    return `[browser-mcp-relay] Browser profile: CLONE of "${project}" (another session holds the base) — logins made here are DELETED when this session ends. Call relay_status before any sign-in.`;
+    return `[browser-mcp-relay] Browser profile: CLONE of "${project}" (another session holds the base) — logins made here are DELETED when this session ends. Call relay_status before any sign-in.${lostBase ? LOST_BASE_NOTE : ""}`;
   }
   return `[browser-mcp-relay] Browser profile: TEMPORARY (temp-dir project) — nothing persists after this session. Call relay_status for details.`;
 }

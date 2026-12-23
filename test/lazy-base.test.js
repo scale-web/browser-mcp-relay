@@ -92,6 +92,7 @@ test("a session that never opens a browser does not hold the base: the first ses
     const later = await browse(a);
     assert.strictEqual(later.res.isError, undefined, later.text);
     assert.ok(later.notices.some((t) => /Browser profile: CLONE of "lazyproj"/.test(t)), later.notices.join("\n"));
+    assert.ok(!later.notices.some((t) => /gave the base back/.test(t)), "A never held the base: no lost-base hint");
     const sa2 = await status(a);
     assert.strictEqual(sa2.mode, "clone");
     assert.strictEqual(sa2.base.holder.pid, b.child.pid);
@@ -175,6 +176,7 @@ test("release on idle close: once the reaper has closed its Brave the holder giv
     const ra = await browse(a); // A's next browser call: B holds the base now
     assert.strictEqual(ra.res.isError, undefined, ra.text);
     assert.ok(ra.notices.some((t) => /CLONE of "lazyproj"/.test(t)), ra.notices.join("\n"));
+    assert.ok(ra.notices.some((t) => /gave the base back .*reconnect this relay \(\/mcp\)/.test(t)), `says how to get the base again: ${ra.notices.join("\n")}`);
     assert.strictEqual((await status(a)).mode, "clone");
     assert.strictEqual(recordPid(h.base), b.child.pid);
   } finally {
@@ -480,8 +482,12 @@ test("relay-ensure: two profile-less sessions of one base → exit 4 naming both
     const out = await client(["--profile", base, "--cache-root", cache]);
     assert.strictEqual(out.code, 4, out.stderr);
     assert.ok(out.stderr.includes(String(process.pid)) && out.stderr.includes(String(other.pid)), out.stderr);
+    assert.match(out.stderr, /make a browser call in the session you mean first/);
     const proj = await client(["--project", "acme", "--cache-root", cache]);
     assert.strictEqual(proj.code, 4, proj.stderr);
+    assert.strictEqual(proj.stderr.split(base).length - 1, 1, `the base dir is listed once: ${proj.stderr}`);
+    assert.ok(proj.stderr.includes(String(process.pid)) && proj.stderr.includes(String(other.pid)), proj.stderr);
+    assert.match(proj.stderr, /make a browser call in the session you mean first/);
 
     // A relay owning the dir wins over any .home: the claim record's live pid
     // (this process), not the profile-less relay (the child) whose .home names it.
@@ -509,6 +515,57 @@ test("relay-ensure: two profile-less sessions of one base → exit 4 naming both
     if (other && isAlive(other.pid)) other.kill("SIGKILL");
     if (h) h.close();
   }
+});
+
+test("control socket: the ensure reply names the profile it ended up on; relay-ensure says so when a profile-less relay claimed a clone instead of the base", T_CTL, async () => {
+  // The stub claim is a clone (another session took the base between the client's lookup and the claim).
+  const r = await startRelay({ idleMinutes: "0", files: { "clone-mode": "1" } });
+  const cache = path.join(r.dir, "cache");
+  try {
+    await r.request("tools/list", {});
+    await waitFor(() => fs.existsSync(ctl.ctlHomePath(cache, r.child.pid)), 3000, ".home file");
+    const out = await client(["--profile", r.profileDir, "--cache-root", cache]);
+    assert.strictEqual(out.code, 0, out.stderr);
+    assert.strictEqual(out.stdout, "10032\n", "stdout stays the port alone");
+    const clone = path.join(fs.realpathSync(r.dir), "clone");
+    assert.ok(out.stderr.includes(`the session claimed ${clone} (clone), not ${fs.realpathSync(r.profileDir)}`), out.stderr);
+    // The raw reply carries dir + mode.
+    const reply = await new Promise((resolve, reject) => {
+      const s = require("node:net").connect(ctl.ctlSocketPath(cache, r.child.pid));
+      let buf = "";
+      s.on("connect", () => s.write(JSON.stringify({ op: "ensure", dir: clone }) + "\n"));
+      s.on("data", (c) => { buf += c; });
+      s.on("end", () => resolve(JSON.parse(buf)));
+      s.on("error", reject);
+    });
+    assert.deepStrictEqual(reply, { ok: true, cdpPort: 10032, dir: clone, mode: "clone" });
+  } finally {
+    await r.stop();
+  }
+});
+
+test("local-config.json: an unquoted false / 0 for BROWSER_RELAY_LAZY_BASE turns the lazy base off (it is not dropped); true / 1 / unset keep it on; other keys still ignore non-strings", () => {
+  const { loadLocalConfig, applyLocalConfigToEnv } = require("../src/local-config.js");
+  const { lazyBaseEnabled } = require("../src/index.js");
+  const dir = mkTmp("lb-cfg-");
+  const file = path.join(dir, "local-config.json");
+  const lazy = (value) => {
+    fs.writeFileSync(file, JSON.stringify({ BROWSER_RELAY_LAZY_BASE: value, BROWSER_RELAY_IDLE_MINUTES: 5 }));
+    const env = applyLocalConfigToEnv({}, { path: file, refresh: true });
+    return { on: lazyBaseEnabled({ plain: false, env }), env };
+  };
+  assert.strictEqual(lazy(false).on, false, "boolean false");
+  assert.strictEqual(lazy(0).on, false, "number 0");
+  assert.strictEqual(lazy("0").on, false, "string \"0\"");
+  assert.strictEqual(lazy("off").on, false, "string \"off\"");
+  assert.strictEqual(lazy(true).on, true, "boolean true");
+  assert.strictEqual(lazy(1).on, true, "number 1");
+  assert.strictEqual(lazy(2).env.BROWSER_RELAY_LAZY_BASE, undefined, "another number is still ignored");
+  assert.strictEqual(lazy(false).env.BROWSER_RELAY_IDLE_MINUTES, undefined, "other keys keep ignoring non-strings");
+  assert.strictEqual(lazyBaseEnabled({ plain: false, env: {} }), true, "unset: on");
+  assert.strictEqual(lazyBaseEnabled({ plain: true, env: {} }), false, "never for plain-flags");
+  assert.deepStrictEqual(loadLocalConfig({ path: file, refresh: true }), { BROWSER_RELAY_LAZY_BASE: "0" });
+  loadLocalConfig({ refresh: true }); // leave the cache on the repo's own path
 });
 
 test("ctl: sweepDeadHomes removes only regular .home files of gone pids", T_CTL, async () => {

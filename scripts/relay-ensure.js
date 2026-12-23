@@ -197,7 +197,19 @@ function findProjectRelays(slug, cacheRoot) {
     }
   }
   if (live.length === 1) return live[0];
-  if (live.length > 1) throw new EnsureError(EXIT.AMBIGUOUS, `${live.length} live sessions for project "${slug}" — pass --profile with one of:\n${live.map((r) => `  ${r.dir}`).join("\n")}`);
+  if (live.length > 1) {
+    // Lazy base: sessions that hold no profile yet all name the base dir — one
+    // line for it (with their pids), and --profile cannot pick between them.
+    const idle = live.filter((r) => idleRelaysFor(r.dir, cacheRoot).some((x) => x.pid === r.pid));
+    const lines = [];
+    for (const r of live) {
+      const pids = idle.filter((x) => x.dir === r.dir).map((x) => x.pid);
+      const line = `  ${r.dir}${pids.length ? ` (${pids.length} session(s) holding no profile yet: relay pid ${pids.join(", ")})` : ""}`;
+      if (!lines.includes(line)) lines.push(line);
+    }
+    const advice = idle.length > 1 ? `\nSessions holding no profile yet share their base dir: make a browser call in the session you mean first, then pass --profile with the dir it claimed.` : "";
+    throw new EnsureError(EXIT.AMBIGUOUS, `${live.length} live sessions for project "${slug}" — pass --profile with one of:\n${lines.join("\n")}${advice}`);
+  }
   if (refusals.length) throw refusals[0];
   throw new EnsureError(EXIT.NO_RELAY, `no live relay session for project "${slug}" under ${cacheRoot} — open that session; nothing was launched`);
 }
@@ -240,7 +252,14 @@ async function ensure(opts) {
   const deadline = Date.now() + BUSY_RETRY_MS;
   for (;;) {
     const r = await exchange(relay.socket, req);
-    if (r && r.ok === true && Number.isInteger(r.cdpPort)) return r.cdpPort;
+    if (r && r.ok === true && Number.isInteger(r.cdpPort)) {
+      // Lazy base: a session holding no profile claims at the ensure — the
+      // base if still free, else a clone. Say which, when it is not the dir asked for.
+      if (typeof r.dir === "string" && r.dir !== relay.dir) {
+        process.stderr.write(`relay-ensure: note: the session claimed ${r.dir}${r.mode ? ` (${r.mode})` : ""}, not ${relay.dir} — another session took that profile first; the port is this session's Brave\n`);
+      }
+      return r.cdpPort;
+    }
     const err = r && typeof r.error === "string" ? r.error : "unknown error";
     if (err === "busy" && Date.now() < deadline) { await new Promise((res) => setTimeout(res, 250)); continue; }
     throw new EnsureError(EXIT.FAILED, `the relay (pid ${relay.pid}) refused: ${err}`);
