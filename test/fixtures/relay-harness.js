@@ -132,8 +132,13 @@ stubModule(path.join(SRC, "cdp-bridge.js"), {
   closeBrave: async (h) => { if (h) { log(`brave-closed ${h.id}`); h.context.emit("close"); } },
   // $HARNESS_DIR/close-hard-hang: a hard close never settles (a wedged
   // renderer hanging context.close()); it still logs that it was asked.
+  // $HARNESS_DIR/close-hard-delay-ms = N: a hard close takes N ms (logs
+  // "close-hard-started" first), e.g. an idle close a tool call lands in.
   closeBraveHard: async (h) => {
     if (!h) return;
+    let delay = 0;
+    try { delay = Number(fs.readFileSync(path.join(dir, "close-hard-delay-ms"), "utf8")); } catch { /* none */ }
+    if (delay > 0) { log(`close-hard-started ${h.id}`); await new Promise((r) => setTimeout(r, delay)); }
     log(`brave-closed ${h.id} hard`);
     if (fs.existsSync(path.join(dir, "close-hard-hang"))) await new Promise(() => {});
     h.context.emit("close");

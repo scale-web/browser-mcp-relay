@@ -226,6 +226,28 @@ test("the base is kept while a Brave still runs on it, or while the process list
   }
 });
 
+test("no release while the idle close is still closing Brave: not by the reaper's next ticks, nor after a call that lands mid-close starts a new Brave", T, async () => {
+  const h = fixtureHome();
+  // 3 s idle window, 50 ms ticks, the first hard close takes 1.5 s.
+  const a = await realRelay(h, { idleMinutes: "0.05", files: { "reaper-tick-ms": "50", "close-hard-delay-ms": "1500" } });
+  try {
+    await browse(a);
+    await waitFor(() => /HARNESS close-hard-started brave-1/.test(a.stderr()), 10000, "the idle close starts");
+    fs.rmSync(path.join(a.dir, "close-hard-delay-ms")); // only this close is slow
+    await new Promise((res) => setTimeout(res, 400)); // ~8 reaper ticks with no Brave handle
+    assert.doesNotMatch(a.stderr(), /gave back the base profile/, "brave-1 may still be on the dir: kept while its close runs");
+    const r = await browse(a); // the handle is already forgotten, so this launches brave-2
+    assert.strictEqual(r.res.isError, undefined, r.text);
+    await waitFor(() => /HARNESS brave-closed brave-1 hard/.test(a.stderr()), 4000, "the slow close ends");
+    await new Promise((res) => setTimeout(res, 300));
+    assert.doesNotMatch(a.stderr(), /gave back the base profile/, "brave-2 runs on the base: it must not be given away");
+    assert.strictEqual(recordPid(h.base), a.child.pid);
+    assert.strictEqual(a.count(/HARNESS claim\b/g), 1, "the claim was never dropped");
+  } finally {
+    await a.stop();
+  }
+});
+
 test("a fresh keep-alive holds the base too, even with no Brave", T, async () => {
   const h = fixtureHome();
   const a = await realRelay(h, { idleMinutes: "0.02", files: { "reaper-tick-ms": "50", "brave-on-dir": "yes" } });
@@ -437,6 +459,15 @@ test("relay-ensure: two profile-less sessions of one base → exit 4 naming both
     const proj = await client(["--project", "acme", "--cache-root", cache]);
     assert.strictEqual(proj.code, 4, proj.stderr);
 
+    // A relay owning the dir wins over any .home: the claim record's live pid
+    // (this process), not the profile-less relay (the child) whose .home names it.
+    h.setHome(null);
+    fs.writeFileSync(path.join(base, ".mcp-wrapper-lock"), JSON.stringify({ v: 2, pid: process.pid }));
+    assert.strictEqual(relayFor(base, cache).pid, process.pid, "the owner, not the idle relay");
+    fs.rmSync(path.join(base, ".mcp-wrapper-lock"));
+    assert.strictEqual(relayFor(base, cache).pid, other.pid, "no owner: the one idle relay");
+    h.setHome(base);
+
     // A .home naming another base, and one whose pid is gone: both skipped.
     const exitedP = new Promise((res) => other.once("exit", res));
     other.kill("SIGKILL"); // the child this test started
@@ -446,10 +477,6 @@ test("relay-ensure: two profile-less sessions of one base → exit 4 naming both
     assert.strictEqual(idleRelaysFor(base, cache).length, 0, "a .home naming another base is skipped");
     const none = await client(["--profile", base, "--cache-root", cache]);
     assert.strictEqual(none.code, 3, none.stderr);
-    // A relay owning the dir wins over any .home: the claim record's live pid.
-    h.setHome(base);
-    fs.writeFileSync(path.join(base, ".mcp-wrapper-lock"), JSON.stringify({ v: 2, pid: process.pid }));
-    assert.strictEqual(relayFor(base, cache).pid, process.pid);
     // close() removes this relay's .home.
     h.close();
     h = null;

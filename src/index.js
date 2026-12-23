@@ -1217,6 +1217,8 @@ async function main() {
   // -- Lazy base: claim bookkeeping and the idle release (main(), step 1) --
   // Why the last release attempt kept the base (logged once per idle period).
   let baseKeptLogged = null;
+  // Idle closes of this relay's Brave still running (idleReapBrave).
+  let idleClosesRunning = 0;
   // Claims and releases, one JSON line each (names and counts only), in a log
   // of their own: <cache root>/profile-claims.log (0600, rotated like
   // reap-events.log). Lazy claims happen after start, so Claude Code's MCP log
@@ -1246,8 +1248,8 @@ async function main() {
 
   /**
    * Lazy base: give the BASE profile back — only once nothing of this relay
-   * uses it: no Brave handle, no launch or version relaunch in flight, no call
-   * running, not shutting down, and the process list (read, never signalled)
+   * uses it: no Brave handle, no launch, idle close or version relaunch in
+   * flight, no call running, not shutting down, and the process list (read, never signalled)
    * shows NO Brave on the dir; an unreadable list keeps it (fail closed). The
    * order is shutdown's: Brave is closed first, the claim released last
    * (record, then flock), so a peer never claims a dir a Brave still has open.
@@ -1256,7 +1258,7 @@ async function main() {
    */
   function releaseIdleBase(reason) {
     if (!lazyBase || !claim || mode !== "base") return false;
-    if (relayShuttingDown || bridge || braveLaunchPromise || versionRelaunchPromise || inFlightRequests > 0) return false;
+    if (relayShuttingDown || bridge || braveLaunchPromise || versionRelaunchPromise || inFlightRequests > 0 || idleClosesRunning > 0) return false;
     const onDir = pool.braveRunsOnDir(dir);
     if (onDir !== false) {
       const why = onDir === null ? "the process list could not be read" : "a Brave still runs on it";
@@ -1355,8 +1357,16 @@ async function main() {
     if (!bridge) return;
     const b = bridge;
     forgetBrave(b);
-    await closeBraveHard(b);
-    removeClosedBravesPortFile(b);
+    // Lazy base: never given back while this close runs — its handle is already
+    // forgotten, so only this count says the Brave may still be on the dir
+    // (releaseIdleBase). A close that never settles keeps the base.
+    idleClosesRunning++;
+    try {
+      await closeBraveHard(b);
+      removeClosedBravesPortFile(b);
+    } finally {
+      idleClosesRunning--;
+    }
   }
 
   /**
