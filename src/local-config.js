@@ -33,6 +33,10 @@ const LOCAL_CONFIG_PATH = path.join(REPO_ROOT, "local-config.json");
 let cached = null; // { value, mtimeMs } | null
 let cacheKey = null;
 
+// Keys that are on/off switches: an unquoted false / 0 / true / 1 is taken as
+// "0" / "1" (other keys keep ignoring non-string values).
+const BOOLEAN_KEYS = new Set(["BROWSER_RELAY_LAZY_BASE"]);
+
 /**
  * Load local-config.json if it exists. Returns an object with only the
  * meaningful (non-empty, non-doc) keys. Lines beginning with `_` (e.g.
@@ -80,6 +84,12 @@ function loadLocalConfig(opts = {}) {
   const out = {};
   for (const [k, v] of Object.entries(parsed)) {
     if (k.startsWith("_")) continue; // doc comment / placeholder
+    // An on/off switch written unquoted (false / 0 / true / 1) means what it
+    // says; dropping it would leave the switch at its default unseen.
+    if (BOOLEAN_KEYS.has(k) && (typeof v === "boolean" || v === 0 || v === 1)) {
+      out[k] = v === true || v === 1 ? "1" : "0";
+      continue;
+    }
     if (typeof v !== "string") continue; // ignore non-string values defensively
     if (v.length === 0) continue; // empty placeholder
     out[k] = v;

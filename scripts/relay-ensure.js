@@ -20,8 +20,15 @@
 //   3  no live relay session owns that profile (open the session) — nothing
 //      was launched. The relay is found from the profile's status sidecar, or,
 //      before the session's first tool call (no sidecar yet), from the claim
-//      record the relay writes at start (.mcp-wrapper-lock).
-//   4  --project matched more than one live session: pass --profile
+//      record the relay writes when it claims (.mcp-wrapper-lock). Lazy base
+//      (2026-12-23): a relay that holds no profile yet, or gave its base back
+//      after an idle close, is found instead from <cache root>/ctl/<pid>.home,
+//      which names its project's base dir — only when no live relay owns that
+//      dir; the ensure then claims a profile as a tool call would (the base
+//      when free, else a clone) and the port printed is that Brave's.
+//   4  --project matched more than one live session, or --profile a base that
+//      more than one profile-less session would claim: pass --profile, or make
+//      a browser call in the session you mean first
 //
 // --hold-minutes (1-10, default 5): the idle reaper leaves this Brave alone for
 // that long after the ensure. Not a keep-alive: while the script holds a CDP
@@ -94,7 +101,7 @@ function relayFor(profileDir, cacheRoot) {
   // A relay writes its sidecar only from its first tool call or Brave launch
   // on (never at start: /next reads one as "this session used the relay").
   // Before that, or when the sidecar is a killed relay's, the claim record it
-  // writes at start (profile-lock.js) names its pid; its socket can then only
+  // writes when it claims (profile-lock.js) names its pid; its socket can then only
   // be <cacheRoot>/ctl/<pid>.sock, checked below like a sidecar's.
   let side = readPidFile(path.join(profileDir, SIDECAR_NAME), "status sidecar", noRelay);
   const sideLive = !!side && pidAlive(side.pid) === true;
@@ -103,8 +110,23 @@ function relayFor(profileDir, cacheRoot) {
   // The claim record names the relay that holds the profile now: a sidecar naming
   // another live pid is a killed relay's whose pid was reused.
   if (rec && pidAlive(rec.pid) === true && (!sideLive || side.pid !== rec.pid)) side = { pid: rec.pid, ctlSocket: ctlSocket.ctlSocketPath(cacheRoot, rec.pid) };
+  // Lazy base: no live relay owns the dir — a relay holding no profile whose
+  // .home names it would claim it at an ensure.
+  if (!side || pidAlive(side.pid) !== true) {
+    const idle = idleRelaysFor(profileDir, cacheRoot);
+    if (idle.length === 1) return idle[0];
+    if (idle.length > 1) {
+      throw new EnsureError(EXIT.AMBIGUOUS, `${idle.length} live sessions hold no profile and would claim ${profileDir} (relay pids ${idle.map((r) => r.pid).join(", ")}); make a browser call in the session you mean first, then pass --profile with the dir it claimed`);
+    }
+  }
   if (!side) throw noRelay("no status sidecar or claim record: no session holds it, or it has ended");
   if (pidAlive(side.pid) !== true) throw noRelay(`relay pid ${side.pid} is not running`);
+  return checkedRelay(side, profileDir, cacheRoot, noRelay);
+}
+
+/** `side` ({pid, ctlSocket, ctlRefused?}) once its socket is exactly
+ *  <cacheRoot>/ctl/<pid>.sock, a socket of ours in a 0700 folder of ours. */
+function checkedRelay(side, profileDir, cacheRoot, noRelay) {
   if (!side.ctlSocket) {
     if (side.ctlRefused) throw new EnsureError(EXIT.FAILED, `the relay (pid ${side.pid}) has no control socket: ${side.ctlRefused}`);
     throw noRelay(`relay pid ${side.pid} has no control socket (a relay from before 2026-12-18?)`);
@@ -118,6 +140,30 @@ function relayFor(profileDir, cacheRoot) {
   try { sst = fs.lstatSync(want); } catch { throw noRelay("its control socket is gone"); }
   if (!sst.isSocket() || !uidOk(sst)) throw noRelay("its control socket is not a socket of yours");
   return { pid: side.pid, socket: want, dir: profileDir };
+}
+
+/**
+ * Lazy base: live relays that hold no profile and whose <cacheRoot>/ctl/<pid>.home
+ * names `profileDir` (realpath) as their base — each checked like a sidecar's
+ * relay (a regular file of ours, a live pid matching its name, its socket a
+ * socket of ours in the 0700 folder). Anything that fails a check is skipped.
+ */
+function idleRelaysFor(profileDir, cacheRoot) {
+  const dir = ctlSocket.ctlDir(cacheRoot);
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch { return []; }
+  const out = [];
+  const skip = (why) => new EnsureError(EXIT.NO_RELAY, why);
+  for (const name of names) {
+    const m = /^([1-9][0-9]{0,6})\.home$/.exec(name);
+    if (!m) continue;
+    try {
+      const o = readPidFile(path.join(dir, name), ".home file", skip);
+      if (!o || o.pid !== Number(m[1]) || o.home !== profileDir || pidAlive(o.pid) !== true) continue;
+      out.push(checkedRelay({ pid: o.pid, ctlSocket: ctlSocket.ctlSocketPath(cacheRoot, o.pid) }, profileDir, cacheRoot, skip));
+    } catch { /* not a usable relay */ }
+  }
+  return out;
 }
 
 /** `file`'s JSON when it is a regular file of ours naming a pid; null when absent. */
@@ -144,16 +190,35 @@ function findProjectRelays(slug, cacheRoot) {
   const refusals = [];
   for (const d of dirs) {
     if (!fs.existsSync(d)) continue;
-    try { live.push(relayFor(realDir(d), cacheRoot)); } catch (e) { if (e.code === EXIT.FAILED) refusals.push(e); }
+    try { live.push(relayFor(realDir(d), cacheRoot)); } catch (e) {
+      if (e.code === EXIT.FAILED) refusals.push(e);
+      // Lazy base: several profile-less sessions of this project, each one live.
+      else if (e.code === EXIT.AMBIGUOUS) live.push(...idleRelaysFor(realDir(d), cacheRoot));
+    }
   }
   if (live.length === 1) return live[0];
-  if (live.length > 1) throw new EnsureError(EXIT.AMBIGUOUS, `${live.length} live sessions for project "${slug}" — pass --profile with one of:\n${live.map((r) => `  ${r.dir}`).join("\n")}`);
+  if (live.length > 1) {
+    // Lazy base: sessions that hold no profile yet all name the base dir — one
+    // line for it (with their pids), and --profile cannot pick between them.
+    const idle = live.filter((r) => idleRelaysFor(r.dir, cacheRoot).some((x) => x.pid === r.pid));
+    const lines = [];
+    for (const r of live) {
+      const pids = idle.filter((x) => x.dir === r.dir).map((x) => x.pid);
+      const line = `  ${r.dir}${pids.length ? ` (${pids.length} session(s) holding no profile yet: relay pid ${pids.join(", ")})` : ""}`;
+      if (!lines.includes(line)) lines.push(line);
+    }
+    const advice = idle.length > 1 ? `\nSessions holding no profile yet share their base dir: make a browser call in the session you mean first, then pass --profile with the dir it claimed.` : "";
+    throw new EnsureError(EXIT.AMBIGUOUS, `${live.length} live sessions for project "${slug}" — pass --profile with one of:\n${lines.join("\n")}${advice}`);
+  }
   if (refusals.length) throw refusals[0];
   throw new EnsureError(EXIT.NO_RELAY, `no live relay session for project "${slug}" under ${cacheRoot} — open that session; nothing was launched`);
 }
 
 function realDir(d) {
-  try { return fs.realpathSync(d); } catch { return path.resolve(d); }
+  const abs = path.resolve(d);
+  try { return fs.realpathSync(abs); } catch { /* not there yet: resolve its nearest existing parent */ }
+  const parent = path.dirname(abs);
+  return parent === abs ? abs : path.join(realDir(parent), path.basename(abs));
 }
 
 /** One request over the socket → the reply object. */
@@ -187,7 +252,14 @@ async function ensure(opts) {
   const deadline = Date.now() + BUSY_RETRY_MS;
   for (;;) {
     const r = await exchange(relay.socket, req);
-    if (r && r.ok === true && Number.isInteger(r.cdpPort)) return r.cdpPort;
+    if (r && r.ok === true && Number.isInteger(r.cdpPort)) {
+      // Lazy base: a session holding no profile claims at the ensure — the
+      // base if still free, else a clone. Say which, when it is not the dir asked for.
+      if (typeof r.dir === "string" && r.dir !== relay.dir) {
+        process.stderr.write(`relay-ensure: note: the session claimed ${r.dir}${r.mode ? ` (${r.mode})` : ""}, not ${relay.dir} — another session took that profile first; the port is this session's Brave\n`);
+      }
+      return r.cdpPort;
+    }
     const err = r && typeof r.error === "string" ? r.error : "unknown error";
     if (err === "busy" && Date.now() < deadline) { await new Promise((res) => setTimeout(res, 250)); continue; }
     throw new EnsureError(EXIT.FAILED, `the relay (pid ${relay.pid}) refused: ${err}`);
@@ -209,4 +281,4 @@ if (require.main === module) {
   cli(process.argv.slice(2)).then((code) => { process.exitCode = code; });
 }
 
-module.exports = { EXIT, parseArgs, relayFor, findProjectRelays, ensure, cli };
+module.exports = { EXIT, parseArgs, relayFor, idleRelaysFor, findProjectRelays, ensure, cli };

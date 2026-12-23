@@ -23,12 +23,26 @@
 // relay must never hand out THAT relay's Brave). `holdMinutes` (optional,
 // HOLD_MIN..HOLD_MAX, default HOLD_DEFAULT) is how long the idle reaper leaves
 // this Brave alone after the ensure — a bounded hold, not a keep-alive. Any
-// other key, op or value is refused. Reply: {"ok":true,"cdpPort":N} (the port
-// is on 127.0.0.1) or {"ok":false,"error":"…"}. One request runs at a time;
+// other key, op or value is refused. Reply:
+// {"ok":true,"cdpPort":N,"dir":"<the profile this Brave runs on, realpath>",
+// "mode":"base"|"clone"} (the port is on 127.0.0.1; dir/mode added 2026-12-23
+// for the lazy base, where a relay asked for its base may have claimed a clone
+// — an onEnsure handler that returns a bare port number still gets the old
+// {"ok":true,"cdpPort":N}) or {"ok":false,"error":"…"}. One request runs at a time;
 // another gets {"ok":false,"error":"busy"} (the client retries).
 //
 // The plain-flags relay never opens one (startCtlSocket throws): CDP from
 // outside would bypass its sign-in lock and tool allowlist.
+//
+// Lazy base (2026-12-23, ask as-ops/ask-6xzcxq): a default relay holds no
+// profile before its first browser call, nor after it gave the BASE back on an
+// idle close (src/index.js), so no profile's status sidecar or claim record
+// names it. While it holds none it writes <ctl folder>/<pid>.home — one JSON
+// line {"v":1,"pid":N,"home":"<its project's base profile dir, realpath>"},
+// 0600 — and removes it when it claims a profile and when it exits; an ensure
+// with "dir" = that home then claims a profile and launches as a tool call
+// would. scripts/relay-ensure.js reads it only when no live relay owns the
+// profile. A SIGKILLed relay's file is swept like its socket.
 
 const fs = require("node:fs");
 const net = require("node:net");
@@ -48,6 +62,8 @@ const ALLOWED_KEYS = new Set(["op", "dir", "holdMinutes"]);
 
 function ctlDir(cacheRoot) { return path.join(cacheRoot, CTL_DIRNAME); }
 function ctlSocketPath(cacheRoot, pid = process.pid) { return path.join(ctlDir(cacheRoot), `${pid}.sock`); }
+/** Lazy base: the file naming the base profile of a relay that holds no profile. */
+function ctlHomePath(cacheRoot, pid = process.pid) { return path.join(ctlDir(cacheRoot), `${pid}.home`); }
 /** The hold, in ms, for `holdMinutes` (a seam: the relay harness shortens a minute). */
 function holdMs(holdMinutes) { return holdMinutes * 60_000; }
 
@@ -121,8 +137,47 @@ function sweepDeadSockets(dir, ownPid = process.pid) {
 }
 
 /**
+ * Lazy base: remove <pid>.home files a SIGKILLed relay left (regular files of
+ * this user whose pid is gone; ESRCH only). Returns the names removed.
+ */
+function sweepDeadHomes(dir, ownPid = process.pid) {
+  const removed = [];
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch { return removed; }
+  for (const name of names) {
+    const m = /^([1-9][0-9]{0,6})\.home$/.exec(name);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    if (pid === ownPid) continue;
+    const p = path.join(dir, name);
+    let st;
+    try { st = fs.lstatSync(p); } catch { continue; }
+    if (!st.isFile()) continue;
+    if (typeof process.getuid === "function" && st.uid !== process.getuid()) continue;
+    let gone = false;
+    try { process.kill(pid, 0); } catch (e) { gone = e.code === "ESRCH"; }
+    if (!gone) continue;
+    try { fs.unlinkSync(p); removed.push(name); } catch { /* gone meanwhile */ }
+  }
+  return removed;
+}
+
+/** Write (home: the base dir, realpath) or remove (home null) this relay's <pid>.home, tmp+rename 0600. */
+function writeHome(cacheRoot, home, pid = process.pid) {
+  const p = ctlHomePath(cacheRoot, pid);
+  if (!home) {
+    try { fs.unlinkSync(p); } catch (e) { if (e.code !== "ENOENT") throw e; }
+    return;
+  }
+  const tmp = `${p}.${pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify({ v: 1, pid, home }) + "\n", { mode: 0o600 });
+  fs.renameSync(tmp, p);
+}
+
+/**
  * Listen on <cacheRoot>/ctl/<pid>.sock. Resolves { path, close() }.
- * onEnsure({ dir, holdMinutes }) resolves the CDP port or throws (its message
+ * onEnsure({ dir, holdMinutes }) resolves the CDP port (or { port, dir, mode },
+ * passed on in the reply as cdpPort, dir, mode) or throws (its message
  * is the reply's error). It is never given anything else from the caller.
  */
 async function startCtlSocket({ cacheRoot, plain, onEnsure, pid = process.pid, log = () => {} }) {
@@ -138,6 +193,10 @@ async function startCtlSocket({ cacheRoot, plain, onEnsure, pid = process.pid, l
     const swept = sweepDeadSockets(dir, pid);
     if (swept.length) log(`control socket: removed ${swept.length} left by relays that are gone (${swept.join(", ")})`);
   } catch (e) { log(`control socket: sweep of dead relays' sockets failed: ${e.message}`); }
+  try {
+    const swept = sweepDeadHomes(dir, pid);
+    if (swept.length) log(`control socket: removed ${swept.length} .home file(s) left by relays that are gone (${swept.join(", ")})`);
+  } catch (e) { log(`control socket: sweep of dead relays' .home files failed: ${e.message}`); }
 
   let busy = false;
   const server = net.createServer((sock) => {
@@ -162,9 +221,12 @@ async function startCtlSocket({ cacheRoot, plain, onEnsure, pid = process.pid, l
       if (busy) { reply({ ok: false, error: "busy" }); return; }
       busy = true;
       try {
-        const port = await onEnsure({ dir: req.dir, holdMinutes: req.holdMinutes });
+        // A number (the port), or { port, dir, mode }: the profile the ensure
+        // ended up on (lazy base: a relay with no profile may claim a clone).
+        const res = await onEnsure({ dir: req.dir, holdMinutes: req.holdMinutes });
+        const port = res && typeof res === "object" ? res.port : res;
         if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("no CDP port");
-        reply({ ok: true, cdpPort: port });
+        reply({ ok: true, cdpPort: port, ...(res && typeof res === "object" && res.dir ? { dir: res.dir, mode: res.mode } : {}) });
       } catch (e) {
         reply({ ok: false, error: String((e && e.message) || e).slice(0, 500) });
       } finally {
@@ -183,6 +245,11 @@ async function startCtlSocket({ cacheRoot, plain, onEnsure, pid = process.pid, l
   let closed = false;
   return {
     path: sockPath,
+    /** Lazy base: name the base profile this relay will claim (home), or stop naming one (null). Throws on a write failure. */
+    setHome(home) {
+      if (closed && home) return;
+      writeHome(cacheRoot, home, pid);
+    },
     /**
      * Stop listening and remove the socket file. Synchronous. libuv itself
      * unlinks a listening pipe's path when the server closes (measured: Node
@@ -194,6 +261,7 @@ async function startCtlSocket({ cacheRoot, plain, onEnsure, pid = process.pid, l
     close() {
       if (closed) return;
       closed = true;
+      try { writeHome(cacheRoot, null, pid); } catch { /* best-effort */ }
       try {
         const st = fs.lstatSync(sockPath);
         if (st.isSocket() && st.ino === ino) fs.unlinkSync(sockPath);
@@ -205,5 +273,6 @@ async function startCtlSocket({ cacheRoot, plain, onEnsure, pid = process.pid, l
 
 module.exports = {
   CTL_DIRNAME, MAX_LINE, READ_TIMEOUT_MS, HOLD_MIN, HOLD_MAX, HOLD_DEFAULT, SUN_PATH_MAX, PLAINFLAGS_REFUSAL,
-  ctlDir, ctlSocketPath, holdMs, parseRequest, ensurePrivateDir, clearStaleSocket, sweepDeadSockets, startCtlSocket,
+  ctlDir, ctlSocketPath, ctlHomePath, holdMs, parseRequest, ensurePrivateDir, clearStaleSocket, sweepDeadSockets,
+  sweepDeadHomes, writeHome, startCtlSocket,
 };

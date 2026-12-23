@@ -2,7 +2,9 @@
 // real spawnUpstream/getUpstream/ensureBrave/restart logic, real child
 // processes — with only its external collaborators replaced:
 //   - cdp-bridge.js   → a fake Brave (no browser is launched)
-//   - pool-shared.js  → a claim in $HARNESS_DIR (no real profile, lock or reap)
+//   - pool-shared.js  → a claim in $HARNESS_DIR (no real profile, lock or reap);
+//                       with $HARNESS_DIR/real-pool, the REAL module under the
+//                       test's temp HOME (see below)
 //   - meta-guard.js   → layers 2/3 are no-ops (no CDP endpoint to attach to);
 //                       layer 1 (checkToolArgs) stays real
 //   - scripts/patch-bdmcp-bundle.js → no-op (never write node_modules)
@@ -130,8 +132,13 @@ stubModule(path.join(SRC, "cdp-bridge.js"), {
   closeBrave: async (h) => { if (h) { log(`brave-closed ${h.id}`); h.context.emit("close"); } },
   // $HARNESS_DIR/close-hard-hang: a hard close never settles (a wedged
   // renderer hanging context.close()); it still logs that it was asked.
+  // $HARNESS_DIR/close-hard-delay-ms = N: a hard close takes N ms (logs
+  // "close-hard-started" first), e.g. an idle close a tool call lands in.
   closeBraveHard: async (h) => {
     if (!h) return;
+    let delay = 0;
+    try { delay = Number(fs.readFileSync(path.join(dir, "close-hard-delay-ms"), "utf8")); } catch { /* none */ }
+    if (delay > 0) { log(`close-hard-started ${h.id}`); await new Promise((r) => setTimeout(r, delay)); }
     log(`brave-closed ${h.id} hard`);
     if (fs.existsSync(path.join(dir, "close-hard-hang"))) await new Promise(() => {});
     h.context.emit("close");
@@ -150,6 +157,46 @@ stubModule(path.join(SRC, "meta-guard.js"), {
   installWatchdog: () => {},
 });
 
+// $HARNESS_DIR/real-pool: the REAL pool-shared.js — the kernel flock, the claim
+// record, retry + session-clone fallback, clone GC, snapshots — on the profile
+// dirs the test names in the relay's env (BROWSER_RELAY_POOL_DIR, HOME). Refused
+// unless HOME is a temp dir and the pool dir is under it. Only what could reach
+// beyond those dirs is replaced: reapOrphansFor (it signals processes) never
+// runs, findAttachableBrave reads $HARNESS_DIR/attachable as above, and
+// findBraveMainPid is null (no real Brave). braveRunsOnDir: see below.
+const REAL_POOL = fs.existsSync(path.join(dir, "real-pool"));
+// The lazy base release's "does a Brave run on this dir?": $HARNESS_DIR/brave-on-dir
+// = "yes" (a Brave still runs on it) or "fail" (the process list could not be
+// read); re-read on every call, each call logged as "HARNESS brave-on-dir <answer>".
+function braveRunsOnDirAnswer(d, fallback) {
+  let v = null;
+  try { v = fs.readFileSync(path.join(dir, "brave-on-dir"), "utf8").trim(); } catch { /* none */ }
+  const answer = v === "yes" ? true : v === "fail" ? null : fallback(d);
+  log(`brave-on-dir ${answer}`);
+  return answer;
+}
+if (REAL_POOL) {
+  const os = require("node:os");
+  const real = (p) => fs.realpathSync(p);
+  const under = (c, parent) => { const rel = path.relative(parent, c); return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel); };
+  const home = real(os.homedir());
+  const poolDir = process.env.BROWSER_RELAY_POOL_DIR;
+  if (!under(home, real(os.tmpdir())) || !poolDir || !under(path.resolve(poolDir), home)) {
+    log(`real-pool refused: HOME ${home} must be under ${real(os.tmpdir())} and BROWSER_RELAY_POOL_DIR (${poolDir}) under HOME`);
+    process.exit(1);
+  }
+  const realPool = require(path.join(SRC, "pool-shared.js"));
+  stubModule(path.join(SRC, "pool-shared.js"), {
+    ...realPool,
+    claimSlotWithRetry: async (...a) => { log("claim"); return realPool.claimSlotWithRetry(...a); },
+    reapOrphansFor: () => 0,
+    findAttachableBrave: async () => {
+      try { return JSON.parse(fs.readFileSync(path.join(dir, "attachable"), "utf8")); } catch { return null; }
+    },
+    findBraveMainPid: () => null,
+    braveRunsOnDir: (d) => braveRunsOnDirAnswer(d, (x) => realPool.braveRunsOnDir(x)),
+  });
+} else {
 stubModule(path.join(SRC, "pool-shared.js"), {
   CONFIG: {
     poolDirs: [], standalone: true, cookieSourceProfile: null,
@@ -162,7 +209,7 @@ stubModule(path.join(SRC, "pool-shared.js"), {
   // $HARNESS_DIR/plainflags: the claim is a dir under the plain-flags profiles
   // root (the only place that mode drives); with clone-mode too, a session
   // clone of it under the plain-flags clones root.
-  claimSlotWithRetry: async () => (fs.existsSync(path.join(dir, "plainflags"))
+  claimSlotWithRetry: async () => (log("claim"), fs.existsSync(path.join(dir, "plainflags"))
     ? (fs.existsSync(path.join(dir, "clone-mode"))
       ? (fs.mkdirSync(path.join(dir, "cache", "session-clones-plainflags", "harness-p1"), { recursive: true }),
         { dir: path.join(dir, "cache", "session-clones-plainflags", "harness-p1"), lock: null, role: "default", release: () => {},
@@ -176,6 +223,11 @@ stubModule(path.join(SRC, "pool-shared.js"), {
     : { dir: path.join(dir, "profile"), lock: null, role: "default",
       release: () => { log("pool-released"); }, ephemeral: false, baseDir: null }),
   gcSessionClones: () => 0,
+  // The project's base dir (index.js: the lazy base's home): the same dir the
+  // claim above returns as the base (or as a clone's base).
+  pickDirCandidates: () => [fs.existsSync(path.join(dir, "plainflags"))
+    ? path.join(dir, "cache", "profiles-plainflags", "harness") : path.join(dir, "profile")],
+  braveRunsOnDir: (d) => braveRunsOnDirAnswer(d, () => false),
   // Clone refresh: logs what ensureBrave passed; "refreshes" with a sentinel
   // snapshot time so a test can see it carried into the next launch.
   cloneRefreshMaxAgeMs: (env) => Number(env.BROWSER_RELAY_CLONE_REFRESH_HOURS || 12) * 3_600_000,
@@ -199,6 +251,7 @@ stubModule(path.join(SRC, "pool-shared.js"), {
   snapshotCookiesFrom: () => 0,
   snapshotDirsFrom: () => ({ copied: 0, total: 0, bytes: 0, elapsedMs: 0 }),
 });
+}
 
 // $HARNESS_DIR/plainflags (with BROWSER_RELAY_PROFILE_MODE=plainflags in the
 // relay's env): the plain-flags relay runs against the fake Brave. Its test

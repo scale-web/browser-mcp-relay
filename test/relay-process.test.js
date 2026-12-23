@@ -26,6 +26,10 @@ const regPath = () => path.join(cacheRoot(), "project-registry.json");
 const slugOf = (p) => path.basename(p).replace(/[^a-zA-Z0-9_-]/g, "-").toLowerCase();
 const profileOf = (p) => path.join(cacheRoot(), "profiles", slugOf(p));
 const relay = (env) => startRelay({ env: { HOME, ...env } });
+// Claimed at start, as before the lazy base (src/index.js): these tests read
+// the claim relay_status sees with no Brave; the lazy-base claims (first
+// browser call, release on idle close) are in test/lazy-base.test.js.
+const EAGER = { BROWSER_RELAY_LAZY_BASE: "0" };
 const statusOf = async (r) => JSON.parse((await r.call("relay_status")).text);
 function braveOnDir(dir) {
   const out = spawnSync("ps", ["-eo", "pid,command", "-ww"], { encoding: "utf8" }).stdout;
@@ -50,7 +54,7 @@ test("two relays, one project: the first holds the BASE, the second runs on a CL
   freshHome();
   const proj = path.join(HOME, "proj-two");
   const base = profileOf(proj);
-  const a = await relay({ CLAUDE_PROJECT_DIR: proj, CLAUDE_CODE_SESSION_ID: "sess-A" });
+  const a = await relay({ CLAUDE_PROJECT_DIR: proj, CLAUDE_CODE_SESSION_ID: "sess-A", ...EAGER });
   let b;
   try {
     const sa = await statusOf(a);
@@ -63,14 +67,15 @@ test("two relays, one project: the first holds the BASE, the second runs on a CL
     assert.strictEqual(rec.sessionId, "sess-A");
     assert.strictEqual(lock.openFlock(base), null, "A holds the base flock");
     const side = JSON.parse(fs.readFileSync(path.join(base, ".mcp-relay-status.json"), "utf8"));
-    assert.deepStrictEqual(Object.keys(side).sort(), ["braveAlive", "bravePid", "braveVersion", "braveVersionMismatch", "cdpPort", "lane", "lastToolCallAt", "mode", "pid", "ppid", "sessionId", "v"].sort());
+    // ctlSocket / ctlRefused: the control socket (plan C, 2026-12-18), staged at start.
+    assert.deepStrictEqual(Object.keys(side).sort(), ["braveAlive", "bravePid", "braveVersion", "braveVersionMismatch", "cdpPort", "ctlRefused", "ctlSocket", "lane", "lastToolCallAt", "mode", "pid", "ppid", "sessionId", "v"].sort());
     assert.strictEqual(side.braveVersion, null, "no Brave: no version");
     assert.strictEqual(side.braveVersionMismatch, false);
     assert.strictEqual(side.mode, "base");
     assert.strictEqual(side.pid, a.child.pid);
     assert.strictEqual(fs.statSync(path.join(base, ".mcp-relay-status.json")).mode & 0o777, 0o600);
 
-    b = await relay({ CLAUDE_PROJECT_DIR: proj, CLAUDE_CODE_SESSION_ID: "sess-B" });
+    b = await relay({ CLAUDE_PROJECT_DIR: proj, CLAUDE_CODE_SESSION_ID: "sess-B", ...EAGER });
     const res = await b.call("relay_status");
     assert.match(res.notices[0] || "", /Browser profile: CLONE of/, "the first tool result announces the mode");
     const sb = JSON.parse(res.text);
@@ -104,7 +109,7 @@ test("amendment 3: a live legacy record appearing in a dir we hold is reported a
   freshHome();
   const proj = path.join(HOME, "proj-conflict");
   const base = profileOf(proj);
-  const a = await relay({ CLAUDE_PROJECT_DIR: proj });
+  const a = await relay({ CLAUDE_PROJECT_DIR: proj, ...EAGER });
   const s = sleeper();
   try {
     await statusOf(a);
@@ -145,7 +150,8 @@ test("registry: an unparseable registry is never written back (no wipe); the rel
   const before = { text: fs.readFileSync(regPath(), "utf8"), ino: fs.statSync(regPath()).ino };
   const r = await relay({ CLAUDE_PROJECT_DIR: p });
   try {
-    assert.strictEqual((await statusOf(r)).dir, profileOf(p));
+    // Lazy base: nothing claimed yet; relay_status names the base it would claim.
+    assert.strictEqual((await statusOf(r)).base.dir, profileOf(p));
   } finally {
     await r.stop();
   }

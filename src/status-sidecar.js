@@ -20,6 +20,11 @@
 // bravePid here instead of guessing a port from the slot. Tool-call activity is
 // written at most once a minute (an unref'd interval); Brave and mode changes
 // are written immediately, because a consumer needs the new cdpPort right away.
+// Lazy base (2026-12-23, ask as-ops/ask-6xzcxq): a default relay claims its
+// profile only at its first browser call and may give the BASE back after an
+// idle close (src/index.js). While it holds no profile (mode "none") the
+// sidecar has no dir: nothing is written, and setDir() moves it to the dir of
+// the next claim (the file in the old dir, if still ours, is removed).
 
 const fs = require("node:fs");
 const path = require("node:path");
@@ -27,6 +32,8 @@ const profileLock = require("./profile-lock.js");
 
 const SIDECAR_NAME = ".mcp-relay-status.json";
 const SIDECAR_VERSION = 1;
+// relay_status's mode while a lazy-base relay holds no profile (src/index.js).
+const NO_PROFILE = "none";
 
 function writeSidecarFile(dir, data) {
   const p = path.join(dir, SIDECAR_NAME);
@@ -44,7 +51,8 @@ function readSidecar(dir) {
 
 class StatusSidecar {
   /**
-   * @param {{ dir: string, mode: string, intervalMs?: number, onTick?: () => void, _now?: () => number }} opts
+   * @param {{ dir: string|null, mode: string, intervalMs?: number, onTick?: () => void, _now?: () => number }} opts
+   *   dir null: no profile yet (lazy base) — nothing is written until setDir().
    */
   constructor({ dir, mode, intervalMs = 60_000, onTick = null, _now = () => Date.now() }) {
     this.dir = dir;
@@ -90,8 +98,20 @@ class StatusSidecar {
     Object.assign(this.data, partial);
   }
 
+  /**
+   * Lazy base: this relay now holds profile `dir` (null: none) in `mode`. The
+   * file in the old dir goes if it is still ours; the data waits (dirty) for
+   * the next write, which lands in the new dir.
+   */
+  setDir(dir, mode) {
+    if (this.dir && this.dir !== dir) this.removeOwnFile();
+    this.dir = dir || null;
+    this.data.mode = mode;
+    this.dirty = true;
+  }
+
   flush() {
-    if (!this.dirty) return;
+    if (!this.dirty || !this.dir) return;
     try {
       writeSidecarFile(this.dir, this.data);
       this.lastWriteAt = this._now();
@@ -118,6 +138,12 @@ class StatusSidecar {
   /** Remove the file at shutdown — only if it is still ours. */
   remove() {
     this.stop();
+    this.removeOwnFile();
+  }
+
+  /** Unlink this dir's file when it is ours (its pid is this process); never another relay's. */
+  removeOwnFile() {
+    if (!this.dir) return;
     const side = readSidecar(this.dir);
     if (side && side.pid === process.pid) {
       try { fs.unlinkSync(path.join(this.dir, SIDECAR_NAME)); } catch { /* gone */ }
@@ -149,14 +175,23 @@ function describeHolder(dir, opts = {}) {
 const HOW_TO_GET_BASE =
   "The base profile (this project's saved logins) is held by another session. Logins made in this CLONE are deleted " +
   "when this session ends. To work in the base: finish (or close) the session that holds it, then reconnect this " +
-  "relay (/mcp). Never sign in to client accounts here unless losing that login at session end is fine.";
+  "relay (/mcp). A session also gives the base back once its browser has been closed for being idle; a relay " +
+  "reconnected after that claims the base at its first browser call. Never sign in to client accounts here unless " +
+  "losing that login at session end is fine.";
+
+const NO_PROFILE_NOTE =
+  "This relay holds no browser profile right now. Its next browser call claims one: the BASE profile (this project's " +
+  "saved logins) when no other session holds it, else a CLONE (logins made there are deleted when this session ends). " +
+  "A relay that holds the base gives it back once its browser has been closed for being idle, so other sessions can " +
+  "use it. Call relay_status again after a browser call to see which one this relay got.";
 
 /**
  * Build relay_status's payload. Reads only records and sidecars — never
- * launches Brave or claims anything.
+ * launches Brave or claims anything. `homeDir`: the project's base profile
+ * dir, for a relay that holds no profile (lazy base: dir null, mode "none").
  */
-function buildRelayStatus({ self, dir, baseDir, mode, clonesRoot, cloneBelongsTo, metaGuard }) {
-  const project = path.basename(baseDir || dir);
+function buildRelayStatus({ self, dir, baseDir, mode, homeDir = null, clonesRoot, cloneBelongsTo, metaGuard }) {
+  const project = path.basename(baseDir || dir || homeDir);
   const clones = [];
   let names = [];
   try { names = fs.readdirSync(clonesRoot); } catch { /* none yet */ }
@@ -189,18 +224,29 @@ function buildRelayStatus({ self, dir, baseDir, mode, clonesRoot, cloneBelongsTo
     out.base = { dir: baseDir, holder: describeHolder(baseDir) };
     out.howToGetBase = HOW_TO_GET_BASE;
   }
+  if (mode === NO_PROFILE) {
+    out.base = { dir: homeDir, holder: homeDir ? describeHolder(homeDir) : null };
+    out.note = NO_PROFILE_NOTE;
+  }
   if (self.conflict) out.conflict = self.conflict;
   out.clonesInThisProject = clones;
   return out;
 }
 
-/** The leading text item announced on a mode change. */
-function modeAnnouncement(mode, project) {
+const LOST_BASE_NOTE =
+  " This session gave the base back when its browser was closed for being idle, and another session took it; this " +
+  "clone is kept for the rest of the session. To get the base again: once that session's browser has been idle-closed " +
+  "(or the session ends), reconnect this relay (/mcp) — its next browser call claims the base. Reconnecting ends this " +
+  "clone: sign-ins made only in it are lost, so finish any work that depends on them first.";
+
+/** The leading text item announced on a mode change. `lostBase`: this relay
+ *  held the base earlier and gave it back on an idle close (lazy base). */
+function modeAnnouncement(mode, project, { lostBase = false } = {}) {
   if (mode === "base") {
     return `[browser-mcp-relay] Browser profile: BASE profile "${project}" — logins persist across sessions. Call relay_status for details.`;
   }
   if (mode === "clone") {
-    return `[browser-mcp-relay] Browser profile: CLONE of "${project}" (another session holds the base) — logins made here are DELETED when this session ends. Call relay_status before any sign-in.`;
+    return `[browser-mcp-relay] Browser profile: CLONE of "${project}" (another session holds the base) — logins made here are DELETED when this session ends. Call relay_status before any sign-in.${lostBase ? LOST_BASE_NOTE : ""}`;
   }
   return `[browser-mcp-relay] Browser profile: TEMPORARY (temp-dir project) — nothing persists after this session. Call relay_status for details.`;
 }
@@ -208,6 +254,8 @@ function modeAnnouncement(mode, project) {
 module.exports = {
   SIDECAR_NAME,
   SIDECAR_VERSION,
+  NO_PROFILE,
+  NO_PROFILE_NOTE,
   StatusSidecar,
   readSidecar,
   describeHolder,
