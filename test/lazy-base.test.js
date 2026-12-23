@@ -309,6 +309,30 @@ test("BROWSER_RELAY_LAZY_BASE=0: the base is claimed at start and kept through i
   }
 });
 
+test("shutdown after a lazy claim releases the base as before: record, flock and sidecar gone; a clone dir removed", T, async () => {
+  const h = fixtureHome();
+  const a = await realRelay(h);
+  const b = await realRelay(h);
+  try {
+    await browse(a);
+    await browse(b);
+    const sb = await status(b);
+    assert.strictEqual(sb.mode, "clone");
+    for (const r of [b, a]) {
+      const exited = new Promise((res) => r.child.once("exit", res));
+      r.child.stdin.end(); // the MCP client goes away
+      await exited;
+    }
+    assert.strictEqual(record(h.base).kind, "absent");
+    assert.ok(flockFree(h.base));
+    assert.strictEqual(fs.existsSync(path.join(h.base, SIDECAR_NAME)), false);
+    assert.strictEqual(fs.existsSync(sb.dir), false, "the clone dir is removed at exit");
+  } finally {
+    await a.stop();
+    await b.stop();
+  }
+});
+
 test("shutdown of a relay that never claimed releases nothing and leaves no files in the base", T, async () => {
   const h = fixtureHome();
   const a = await realRelay(h);
