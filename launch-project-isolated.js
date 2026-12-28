@@ -86,7 +86,7 @@ const profileMode = plainflagsMode.profileMode(process.env);
 // then holds a ~8 MB Python stub instead of a ~60 MB relay. After the mode and
 // test-hook refusals above, before anything is written (registry, profile dir).
 // Not for the plain-flags relay (plainflags-stub.py is its stand-in). Falls back
-// to starting the relay now when any piece is missing or execve fails.
+// to starting the relay now when any piece is missing, Python does not run, or execve fails.
 {
   const v = String(process.env.BROWSER_RELAY_LAZY_START ?? "").trim().toLowerCase();
   const off = v === "0" || v === "false" || v === "off";
@@ -98,6 +98,9 @@ const profileMode = plainflagsMode.profileMode(process.env);
     const STUB = path.join(__dirname, "relay-stub.py");
     try {
       fs.accessSync(PY, fs.constants.X_OK);
+      // /usr/bin/python3 is a shim that exists without the Command Line Tools: prove it runs (~30 ms), no stdio.
+      const probe = require("node:child_process").spawnSync(PY, ["-c", ""], { stdio: "ignore", timeout: 10000 });
+      if (probe.status !== 0) throw new Error(`${PY} -c '' did not run (status ${probe.status}${probe.error ? `, ${probe.error.code}` : ""})`);
       fs.accessSync(path.join(__dirname, "plainflags-stub.py"), fs.constants.R_OK);
       fs.accessSync(STUB, fs.constants.R_OK);
       const s = JSON.parse(fs.readFileSync(path.join(__dirname, "default-tools.json"), "utf8"));

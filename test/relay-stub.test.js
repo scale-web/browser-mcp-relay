@@ -58,6 +58,11 @@ fs.writeFileSync(path.join(process.env.FAKE_DIR, "env-" + process.pid + ".json")
   lazyStart: process.env.BROWSER_RELAY_LAZY_START ?? null,
   stubNode: process.env.BROWSER_RELAY_STUB_NODE ?? null,
 }));
+// FAKE_BRAVE: a stand-in Brave (a symlink to /bin/sleep whose name says Brave) started as the relay's child.
+if (process.env.FAKE_BRAVE) {
+  const b = require("node:child_process").spawn(process.env.FAKE_BRAVE, ["300"], { stdio: "ignore" });
+  fs.appendFileSync(path.join(process.env.FAKE_DIR, "brave"), b.pid + require("node:os").EOL);
+}
 require("./fake-plainflags-relay.js");
 `;
 
@@ -65,7 +70,7 @@ require("./fake-plainflags-relay.js");
  * Starts relay-stub.py directly, or (`launcher: true`) `node launch-project-isolated.js`,
  * which must hand over to the stub. The fake relay is the stub's test child.
  */
-function start({ launcher = false, env = {}, mode = "", real = false } = {}) {
+function start({ launcher = false, env = {}, mode = "", real = false, stub = STUB } = {}) {
   const dir = mkTmp("relay-stub-");
   fs.copyFileSync(FAKE, path.join(dir, "fake-plainflags-relay.js"));
   const fake = path.join(dir, "recorder.js");
@@ -86,7 +91,7 @@ function start({ launcher = false, env = {}, mode = "", real = false } = {}) {
   if (env.BROWSER_RELAY_LAZY_START !== undefined) fullEnv.BROWSER_RELAY_LAZY_START = env.BROWSER_RELAY_LAZY_START;
   const child = launcher
     ? spawn(process.execPath, [LAUNCHER], { cwd, env: fullEnv, stdio: ["pipe", "pipe", "pipe"] })
-    : spawn(PY, [STUB], { cwd, env: fullEnv, stdio: ["pipe", "pipe", "pipe"] });
+    : spawn(PY, [stub], { cwd, env: fullEnv, stdio: ["pipe", "pipe", "pipe"] });
   const messages = [];
   const waiters = [];
   let stderr = "";
@@ -125,15 +130,16 @@ function start({ launcher = false, env = {}, mode = "", real = false } = {}) {
   const call = (name, args = {}, id, ms) => request("tools/call", { name, arguments: args }, id, ms);
   const read = (f) => { try { return fs.readFileSync(path.join(dir, f), "utf8"); } catch { return ""; } };
   const received = () => read("received.jsonl").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  const braves = () => read("brave").trim().split("\n").filter(Boolean).map(Number);
   const pids = () => read("pids").trim().split("\n").filter(Boolean).map((l) => l.split(" ").map(Number));
   const envOf = (pid) => JSON.parse(read(`env-${pid}.json`));
   const stop = async () => {
     LIVE.delete(api);
     if (child.exitCode === null && child.signalCode === null) { child.stdin.end(); await Promise.race([exited, sleep(15000)]); }
     if (child.exitCode === null && child.signalCode === null) { child.kill("SIGKILL"); await exited; }
-    for (const p of pids().flat()) { try { process.kill(p, "SIGKILL"); } catch { /* gone */ } } // this test's fakes only
+    for (const p of [...pids().flat(), ...braves()]) { try { process.kill(p, "SIGKILL"); } catch { /* gone */ } } // this test's fakes only
   };
-  const api = { child, home, cwd, dir, messages, waitFor, request, handshake, call, received, pids, envOf, exited, stop, stderr: () => stderr };
+  const api = { child, home, cwd, dir, messages, waitFor, request, handshake, call, received, pids, braves, envOf, exited, stop, stderr: () => stderr };
   LIVE.add(api);
   return api;
 }
@@ -214,6 +220,64 @@ test("stub: stdin EOF stops the relay and its process tree — nothing left", OP
     assert.ok(ex, "the stub exited");
     await waitDead([relay, grandchild], 3000);
   } finally { await s.stop(); }
+});
+
+test("stub: the launcher's node is used while it exists; once it is gone (a removed node-v* folder) the first call falls back to node on PATH", OPTS, async () => {
+  for (const removeIt of [false, true]) {
+    const bin = mkTmp("relay-stub-node-");
+    const wrapper = path.join(bin, "node");
+    const marker = path.join(bin, "used");
+    fs.writeFileSync(wrapper, `#!/bin/sh\necho used >> '${marker}'\nexec '${process.execPath}' "$@"\n`, { mode: 0o755 });
+    const s = start({ env: { BROWSER_RELAY_STUB_NODE: wrapper } });
+    try {
+      await s.handshake();
+      if (removeIt) fs.rmSync(wrapper);
+      const r = await s.call("echo", { n: 1 }, 300);
+      assert.deepStrictEqual(text(r), { id: 300, args: { n: 1 } }, `the first call works (node ${removeIt ? "removed" : "present"})`);
+      assert.strictEqual(fs.existsSync(marker), !removeIt, removeIt ? "the removed node was not used" : "the launcher's node ran the relay");
+      if (removeIt) assert.match(s.stderr(), /\[relay-stub\] .* is gone — starting the relay with node on PATH/);
+    } finally { await s.stop(); }
+  }
+});
+
+test("profile settings: the default profile spares Brave and waits 20 s before a tree kill; the plain-flags profile is unchanged (kills Brave, 10 s)", OPTS, () => {
+  const code = [
+    "import importlib.util, json, sys",
+    "sys.dont_write_bytecode = True",
+    `spec = importlib.util.spec_from_file_location("core", ${JSON.stringify(path.join(REPO, "plainflags-stub.py"))})`,
+    "core = importlib.util.module_from_spec(spec); spec.loader.exec_module(core)",
+    "before = [core.KILL_BRAVE, core.EXIT_GRACE_S, core.NAME]",
+    "core.use_profile('default')",
+    "print(json.dumps([before, [core.KILL_BRAVE, core.EXIT_GRACE_S, core.NAME]]))",
+  ].join("\n");
+  const r = spawnSync(PY, ["-I", "-c", code], { encoding: "utf8" });
+  assert.strictEqual(r.status, 0, r.stderr);
+  assert.deepStrictEqual(JSON.parse(r.stdout), [[true, 10, "plainflags-stub"], [false, 20, "relay-stub"]]);
+});
+
+test("tree kill on an unexpected relay exit: the default stub spares the relay's Brave (and logs brave_spared); the plain-flags stub still kills it", OPTS, async () => {
+  for (const [stubPath, braveSurvives] of [[STUB, true], [path.join(REPO, "plainflags-stub.py"), false]]) {
+    const bin = mkTmp("relay-stub-brave-");
+    const fakeBrave = path.join(bin, "Brave Browser Helper fake");
+    fs.symlinkSync("/bin/sleep", fakeBrave);
+    const log = path.join(mkTmp("relay-stub-log-"), "events.log");
+    const s = start({ stub: stubPath, env: { FAKE_BRAVE: fakeBrave, PLAINFLAGS_STUB_EVENT_LOG: log } });
+    try {
+      await s.handshake();
+      await s.call("echo", {}, 400);
+      const [[relay, grandchild]] = s.pids();
+      const [brave] = s.braves();
+      assert.ok(brave && alive(brave), "the fake Brave runs");
+      const r = await s.call("crash", {}, 401);
+      assert.match(r.error.message, /exited \(code 3\)/);
+      await waitDead([relay, grandchild], 3000);
+      await sleep(300);
+      assert.strictEqual(alive(brave), braveSurvives, `${path.basename(stubPath)}: Brave ${braveSurvives ? "spared" : "killed"}`);
+      const line = fs.readFileSync(log, "utf8").split("\n").find((l) => / tree-kill /.test(l)) || "";
+      if (braveSurvives) assert.match(line, /others=1 brave=0 brave_spared=1/, line);
+      else assert.match(line, /others=2 brave=1$/, line);
+    } finally { await s.stop(); }
+  }
 });
 
 test("launcher: hands over to relay-stub.py in the SAME process — nothing written, no relay, no child — until the first tool call starts the relay", LAUNCH_OPTS, async () => {

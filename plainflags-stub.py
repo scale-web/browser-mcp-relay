@@ -63,9 +63,14 @@ RELAY = "the plain-flags relay"    # in error replies and log lines
 LOG_FILE = "plainflags-stub.log"   # the event log under ~/Library/Logs
 CHILD_ENV = {"BROWSER_RELAY_PROFILE_MODE": "plainflags"}  # forced in the relay's env
 NODE = "node"                      # the node that runs the relay (relay-stub.py: the launcher's own, when given)
+KILL_BRAVE = True                  # a process-tree kill takes the relay's Brave too
 PROFILES = {
     "default": {"NAME": "relay-stub", "RELAY": "the relay", "LOG_FILE": "relay-stub.log",
                 "TOOLS_FILE": os.path.join(HERE, "default-tools.json"),
+                # The default relay's Brave outlives it (the next session attaches; a SIGKILL can lose its cookies):
+                # a tree kill spares Brave, which closes on its own when the relay's Playwright pipe closes. The
+                # grace outlasts the relay's own worst-case shutdown (an 8 s launch wait, then an 8 s closeBrave).
+                "KILL_BRAVE": False, "EXIT_GRACE_S": 20.0,
                 # BROWSER_RELAY_LAZY_START=0: the launcher runs the relay itself instead of starting this stub again.
                 "CHILD_ENV": {"BROWSER_RELAY_PROFILE_MODE": "default", "BROWSER_RELAY_LAZY_START": "0"}},
 }
@@ -73,9 +78,10 @@ PROFILES = {
 
 def use_profile(name, node=None):
     """Make this module the stub for the relay `name` (PROFILES); before Stub() only."""
-    global NAME, RELAY, LOG_FILE, TOOLS_FILE, CHILD_ENV, INIT_ID, LIST_ID, NODE
+    global NAME, RELAY, LOG_FILE, TOOLS_FILE, CHILD_ENV, INIT_ID, LIST_ID, NODE, KILL_BRAVE, EXIT_GRACE_S
     p = PROFILES[name]
     NAME, RELAY, LOG_FILE, TOOLS_FILE, CHILD_ENV = p["NAME"], p["RELAY"], p["LOG_FILE"], p["TOOLS_FILE"], p["CHILD_ENV"]
+    KILL_BRAVE, EXIT_GRACE_S = p["KILL_BRAVE"], p["EXIT_GRACE_S"]
     INIT_ID, LIST_ID = NAME + ":initialize", NAME + ":tools/list"
     if node:
         NODE = node
@@ -363,6 +369,14 @@ class Stub:
 
     # ── the relay ─────────────────────────────────────────────────────────────
 
+    def node(self):
+        """NODE while it is still executable, else `node` on PATH: a session can stay idle for days, and the
+        launcher's resolved node (a versioned folder) may be gone by its first call."""
+        if NODE == "node" or os.access(NODE, os.X_OK):
+            return NODE
+        log("%s is gone — starting the relay with node on PATH" % NODE)
+        return "node"
+
     def start(self):
         import subprocess
         self.last_start = self.started_at = time.monotonic()
@@ -370,7 +384,7 @@ class Stub:
         env.pop("BROWSER_RELAY_STUB_NODE", None)  # relay-stub.py's, for this start only
         try:
             self.proc = subprocess.Popen(
-                [NODE, self.script], stdin=subprocess.PIPE, stdout=subprocess.PIPE,  # stderr: the stub's own
+                [self.node(), self.script], stdin=subprocess.PIPE, stdout=subprocess.PIPE,  # stderr: the stub's own
                 env=env, bufsize=0)  # the caller's process group, as a direct launch: a group kill takes it too
         except OSError as e:
             self.proc = None
@@ -445,6 +459,8 @@ class Stub:
         others = 0
         targets = sorted(kill_targets(p.pid, ps_table(), self.tree))
         brave = brave_pids(targets)
+        if not KILL_BRAVE:
+            targets = [t for t in targets if t not in brave]
         braves = 0
         for pid in [p.pid] + targets:
             try:
@@ -453,16 +469,16 @@ class Stub:
                 braves += pid in brave        # counted only when the kill landed: brave <= others
             except OSError:
                 pass
-        return others, braves
+        return others, braves, (0 if KILL_BRAVE else len(brave))
 
     def end_relay(self, why=None, tree=True):
         """The relay is gone or must go: SIGKILL it (and, unless `tree` is false,
         its process tree), reap it, and answer everything that waited on it with
         an error."""
         p = self.proc
-        others, braves = 0, 0
+        others, braves, spared = 0, 0, 0
         if tree:
-            others, braves = self.kill_tree()
+            others, braves, spared = self.kill_tree()
         else:
             try:
                 os.kill(p.pid, signal.SIGKILL)  # not reaped yet, so the pid is still ours
@@ -478,7 +494,10 @@ class Stub:
         self.proc, self.deadline, self.tree_stale = None, None, False
         if why is None:
             why = "exited (code %d)" % code if code >= 0 else "was killed (signal %d)" % -code
-        event("tree-kill" if tree else "relay-kill", why=why, others=others, brave=braves)
+        fields = dict(why=why, others=others, brave=braves)
+        if not KILL_BRAVE:
+            fields["brave_spared"] = spared
+        event("tree-kill" if tree else "relay-kill", **fields)
         self.why, self.state = RELAY + " " + why, "failed"
         log("relay pid=%d %s" % (p.pid, why))
         waiting = list(self.inflight.values()) + [m["id"] for _, m in self.queue

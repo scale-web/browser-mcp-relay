@@ -28,9 +28,11 @@ def load_core():
 
 
 def main():
-    # After the launcher's execve, Node may have left stdout non-blocking: a full pipe would then fail a write and
-    # stop the stub. A fresh Python expects blocking stdin/stdout.
-    for fd in (0, 1):
+    # After the launcher's execve, Node may have left stdio non-blocking (it sets O_NONBLOCK on a pipe it has used,
+    # stderr included): a full stdout pipe would then fail a write and stop the stub. A fresh Python expects blocking
+    # stdio. The relay, once started, shares fd 2 and may set it non-blocking again; log() then drops a line rather
+    # than block, as with the plain-flags stub.
+    for fd in (0, 1, 2):
         try:
             os.set_blocking(fd, True)
         except OSError:
