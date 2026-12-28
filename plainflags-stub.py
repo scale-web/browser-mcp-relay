@@ -203,17 +203,25 @@ def kill_targets(relay, rows, remembered):
     return (live | left) - {relay, 1, os.getpid()}
 
 
-def brave_pids(pids):
+BRAVE_PS = "/bin/ps"  # brave_pids' ps (tests point it at a stand-in)
+NAME_READS_S = 2.0    # one deadline for the default profile's per-pid name reads, all of them together
+
+
+def brave_pids(pids, timeout=2.0):
     """The pids among `pids` that are Brave processes (browser or helper), by executable name, or None when ps
-    cannot say (it failed or timed out). The event log counts them; the default profile's tree kill spares them
-    (and, on None, kills the relay only). Never raises (any process can set its own name, bytes included): it runs
-    before the kill and must never stop it."""
+    cannot say (it failed, timed out or was killed by a signal; a plain exit 1 for a pid that has exited is an
+    answer). The event log counts them; the default profile's tree kill spares them, and on None reads each pid on
+    its own (Stub.kill_tree). Never raises (any process can set its own name, bytes included): it runs before the
+    kill and must never stop it."""
     try:
         import subprocess
         if not pids:
             return set()
-        out = subprocess.run(["/bin/ps", "-o", "pid=,comm=", "-p", ",".join(str(x) for x in pids)],
-                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=2).stdout
+        r = subprocess.run([BRAVE_PS, "-o", "pid=,comm=", "-p", ",".join(str(x) for x in pids)],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout)
+        if r.returncode < 0:
+            return None
+        out = r.stdout
         found = set()
         for line in out.decode("utf-8", "replace").splitlines():
             parts = line.strip().split(None, 1)
@@ -465,9 +473,12 @@ class Stub:
             if brave is None:
                 # The one ps read failed: read each pid on its own. Spare Brave by name and any pid whose name still
                 # cannot be read (never risk SIGKILLing Brave); kill the rest (the upstream child, …) as usual.
+                # One deadline for all of them: the stub's only thread waits here.
                 keep = []
+                deadline = time.monotonic() + NAME_READS_S
                 for t in targets:
-                    b = brave_pids([t])
+                    left = deadline - time.monotonic()
+                    b = brave_pids([t], timeout=left) if left > 0 else None
                     if b is None:
                         unnamed += 1
                     elif not b:
