@@ -204,9 +204,10 @@ def kill_targets(relay, rows, remembered):
 
 
 def brave_pids(pids):
-    """The pids among `pids` that are Brave processes (browser or helper), by executable name — for the event log
-    only; empty when ps cannot say. Never raises (any process can set its own name, bytes included): it runs before
-    the kill and must never stop it."""
+    """The pids among `pids` that are Brave processes (browser or helper), by executable name, or None when ps
+    cannot say (it failed or timed out). The event log counts them; the default profile's tree kill spares them
+    (and, on None, kills the relay only). Never raises (any process can set its own name, bytes included): it runs
+    before the kill and must never stop it."""
     try:
         import subprocess
         if not pids:
@@ -220,7 +221,7 @@ def brave_pids(pids):
                 found.add(int(parts[0]))
         return found
     except Exception:
-        return set()
+        return None
 
 
 def load_tools_file():
@@ -460,7 +461,10 @@ class Stub:
         targets = sorted(kill_targets(p.pid, ps_table(), self.tree))
         brave = brave_pids(targets)
         if not KILL_BRAVE:
-            targets = [t for t in targets if t not in brave]
+            # Brave unknown (ps failed): the relay only — never risk SIGKILLing Brave.
+            targets = [] if brave is None else [t for t in targets if t not in brave]
+        spared = "unknown" if brave is None else len(brave)
+        brave = brave or set()
         braves = 0
         for pid in [p.pid] + targets:
             try:
@@ -469,7 +473,7 @@ class Stub:
                 braves += pid in brave        # counted only when the kill landed: brave <= others
             except OSError:
                 pass
-        return others, braves, (0 if KILL_BRAVE else len(brave))
+        return others, braves, (0 if KILL_BRAVE else spared)
 
     def end_relay(self, why=None, tree=True):
         """The relay is gone or must go: SIGKILL it (and, unless `tree` is false,

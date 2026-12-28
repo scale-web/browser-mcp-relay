@@ -255,6 +255,42 @@ test("profile settings: the default profile spares Brave and waits 20 s before a
   assert.deepStrictEqual(JSON.parse(r.stdout), [[true, 10, "plainflags-stub"], [false, 20, "relay-stub"]]);
 });
 
+test("ps cannot name the processes: brave_pids() is None; the default stub's tree kill then takes the relay only (brave_spared unknown), the plain-flags one still takes the tree", OPTS, () => {
+  const code = [
+    "import importlib.util, json, subprocess, sys",
+    "sys.dont_write_bytecode = True",
+    `spec = importlib.util.spec_from_file_location("core", ${JSON.stringify(path.join(REPO, "plainflags-stub.py"))})`,
+    "core = importlib.util.module_from_spec(spec); spec.loader.exec_module(core)",
+    "real_run = subprocess.run",
+    "def boom(*a, **k): raise subprocess.TimeoutExpired('ps', 2)",
+    "subprocess.run = boom",
+    "out = {'none': core.brave_pids([1])}",
+    "subprocess.run = real_run",
+    "core.brave_pids = lambda pids: None",
+    "def run(profile):",
+    "    if profile: core.use_profile(profile)",
+    "    relay = subprocess.Popen(['/bin/sleep', '30']); other = subprocess.Popen(['/bin/sleep', '30'])",
+    "    core.kill_targets = lambda r, rows, tree: {other.pid}",
+    "    stub = object.__new__(core.Stub); stub.proc = relay; stub.tree = {}",
+    "    res = stub.kill_tree()",
+    "    relay_code = relay.wait(5)",
+    "    other_alive = other.poll() is None",
+    "    if other_alive: other.kill()",
+    "    other.wait(5)",
+    "    return {'result': list(res), 'relay': relay_code, 'otherAlive': other_alive}",
+    "out['plainflags'] = run(None)",
+    "out['default'] = run('default')",
+    "print(json.dumps(out))",
+  ].join("\n");
+  const r = spawnSync(PY, ["-I", "-c", code], { encoding: "utf8", timeout: 30000 });
+  assert.strictEqual(r.status, 0, r.stderr);
+  assert.deepStrictEqual(JSON.parse(r.stdout), {
+    none: null,
+    plainflags: { result: [1, 0, 0], relay: -9, otherAlive: false },
+    default: { result: [0, 0, "unknown"], relay: -9, otherAlive: true },
+  });
+});
+
 test("tree kill on an unexpected relay exit: the default stub spares the relay's Brave (and logs brave_spared); the plain-flags stub still kills it", OPTS, async () => {
   for (const [stubPath, braveSurvives] of [[STUB, true], [path.join(REPO, "plainflags-stub.py"), false]]) {
     const bin = mkTmp("relay-stub-brave-");
