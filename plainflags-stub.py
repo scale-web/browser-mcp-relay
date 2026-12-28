@@ -209,8 +209,9 @@ NAME_READS_S = 2.0    # one deadline for the default profile's per-pid name read
 
 def brave_pids(pids, timeout=2.0):
     """The pids among `pids` that are Brave processes (browser or helper), by executable name, or None when ps
-    cannot say (it failed, timed out or was killed by a signal; a plain exit 1 for a pid that has exited is an
-    answer). The event log counts them; the default profile's tree kill spares them, and on None reads each pid on
+    cannot say: it failed to run, timed out, was killed by a signal, or exited non-zero without one parsable line
+    (that includes ps's exit 1 for pids that have all exited: None then only spares processes already gone). A
+    non-zero exit WITH lines (some of the pids had exited) is an answer. The event log counts them; the default profile's tree kill spares them, and on None reads each pid on
     its own (Stub.kill_tree). Never raises (any process can set its own name, bytes included): it runs before the
     kill and must never stop it."""
     try:
@@ -221,13 +222,14 @@ def brave_pids(pids, timeout=2.0):
                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout)
         if r.returncode < 0:
             return None
-        out = r.stdout
-        found = set()
-        for line in out.decode("utf-8", "replace").splitlines():
+        found, parsed = set(), 0
+        for line in r.stdout.decode("utf-8", "replace").splitlines():
             parts = line.strip().split(None, 1)
-            if len(parts) == 2 and parts[0].isdigit() and "brave" in os.path.basename(parts[1]).lower():
-                found.add(int(parts[0]))
-        return found
+            if len(parts) == 2 and parts[0].isdigit():
+                parsed += 1
+                if "brave" in os.path.basename(parts[1]).lower():
+                    found.add(int(parts[0]))
+        return None if r.returncode != 0 and parsed == 0 else found
     except Exception:
         return None
 

@@ -302,12 +302,14 @@ test("ps cannot name the processes: brave_pids() is None; the default stub then 
   });
 });
 
-test("brave_pids' ps: killed by a signal → None (batch and per-pid), a plain exit 1 → an answer; a slow ps: the per-pid reads share one ~2 s deadline and the pids left are spared", OPTS, () => {
+test("brave_pids' ps: killed by a signal, or a non-zero exit with no line (2, or 1 for exited pids) → None; a non-zero exit with lines → an answer; default kill_tree spares all on such a ps; a slow ps: the per-pid reads share one ~2 s deadline", OPTS, () => {
   const bin = mkTmp("relay-stub-ps-");
   const sigPs = path.join(bin, "ps-signal");
   fs.writeFileSync(sigPs, "#!/bin/sh\nkill -KILL $$\n", { mode: 0o755 });
   const rc1Ps = path.join(bin, "ps-rc1");
   fs.writeFileSync(rc1Ps, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  const rc2Ps = path.join(bin, "ps-rc2");
+  fs.writeFileSync(rc2Ps, "#!/bin/sh\nexit 2\n", { mode: 0o755 });
   const slowPs = path.join(bin, "ps-slow");
   fs.writeFileSync(slowPs, "#!/bin/sh\nexec /bin/sleep 10\n", { mode: 0o755 });
   const fakeBrave = path.join(bin, "Brave Browser Helper fake");
@@ -322,7 +324,18 @@ test("brave_pids' ps: killed by a signal → None (batch and per-pid), a plain e
     "out['signalBatch'] = core.brave_pids([1, 2])",
     "out['signalOne'] = core.brave_pids([1])",
     `core.BRAVE_PS = ${JSON.stringify(rc1Ps)}`,
-    "out['rc1'] = sorted(core.brave_pids([1]))",
+    "out['rc1'] = core.brave_pids([1])",
+    `core.BRAVE_PS = ${JSON.stringify(rc2Ps)}`,
+    "out['rc2'] = core.brave_pids([1])",
+    "core.BRAVE_PS = '/bin/ps'",
+    "gone = subprocess.Popen(['/usr/bin/true']); gone.wait()",
+    "out['rc1WithLines'] = sorted(core.brave_pids([1, gone.pid]))",
+    "real_brave = core.brave_pids; reads = []",
+    "def recorded(pids, timeout=2.0):",
+    "    reads.append([len(pids), timeout])",
+    "    return real_brave(pids, timeout=timeout)",
+    "core.brave_pids = recorded",
+    "core.ps_table = lambda: {}  # no real ps -ax in the timed path (load cannot slow it)",
     "core.use_profile('default')",
     "def run(ps):",
     "    core.BRAVE_PS = ps",
@@ -330,7 +343,7 @@ test("brave_pids' ps: killed by a signal → None (batch and per-pid), a plain e
     `    kids = [subprocess.Popen(['/bin/sleep', '30']), subprocess.Popen([${JSON.stringify(fakeBrave)}, '30']), subprocess.Popen(['/bin/sleep', '30'])]`,
     "    core.kill_targets = lambda r, rows, tree: {k.pid for k in kids}",
     "    stub = object.__new__(core.Stub); stub.proc = relay; stub.tree = {}",
-    "    t0 = time.monotonic(); res = stub.kill_tree(); took = time.monotonic() - t0",
+    "    del reads[:]; res = stub.kill_tree(); took = [r[1] for r in reads[1:]]  # the per-pid reads' timeouts",
     "    relay_code = relay.wait(5)",
     "    alive = [k.poll() is None for k in kids]",
     "    for k in kids:",
@@ -338,6 +351,7 @@ test("brave_pids' ps: killed by a signal → None (batch and per-pid), a plain e
     "        k.wait(5)",
     "    return {'result': list(res), 'relay': relay_code, 'alive': alive, 'took': took}",
     `out['signalKill'] = run(${JSON.stringify(sigPs)})`,
+    `out['rc2Kill'] = run(${JSON.stringify(rc2Ps)})`,
     `out['slowKill'] = run(${JSON.stringify(slowPs)})`,
     "print(json.dumps(out))",
   ].join("\n");
@@ -346,14 +360,20 @@ test("brave_pids' ps: killed by a signal → None (batch and per-pid), a plain e
   const out = JSON.parse(r.stdout);
   assert.strictEqual(out.signalBatch, null, "a ps killed by a signal is no answer (batch)");
   assert.strictEqual(out.signalOne, null, "… nor for one pid");
-  assert.deepStrictEqual(out.rc1, [], "a plain exit 1 (an exited pid) is an answer: no Brave");
-  for (const k of ["signalKill", "slowKill"]) {
+  assert.strictEqual(out.rc1, null, "exit 1 with no line (all pids exited) → None: it only spares pids already gone");
+  assert.strictEqual(out.rc2, null, "exit 2 with no line → None");
+  assert.deepStrictEqual(out.rc1WithLines, [], "exit 1 WITH a line (pid 1 is there, one exited) → an answer");
+  for (const k of ["signalKill", "rc2Kill", "slowKill"]) {
     assert.deepStrictEqual(out[k].result, [0, 0, "unknown", 3], `${k}: no name read → all three spared, relay only`);
     assert.strictEqual(out[k].relay, -9, `${k}: the relay is killed`);
     assert.deepStrictEqual(out[k].alive, [true, true, true], `${k}: every unnamed pid spared`);
   }
-  // batch read 2 s + all per-pid reads within one 2 s deadline (serial 2 s each would be 2 + 6 s)
-  assert.ok(out.slowKill.took < 5.5, `the slow reads shared one deadline: ${out.slowKill.took.toFixed(2)} s`);
+  // The per-pid reads share one 2 s deadline: each gets only what is left, and no read starts once it has passed
+  // (serial 2 s reads would be three, each given 2 s). Timeouts are asserted, not wall time, so load cannot fail it.
+  const t = out.slowKill.took;
+  assert.ok(t.length >= 1 && t.length < 3, `per-pid reads made: ${JSON.stringify(t)}`);
+  assert.ok(t.every((x) => x > 0 && x <= 2.0) && t.every((x, i) => i === 0 || x < t[i - 1]), `timeouts: ${JSON.stringify(t)}`);
+  assert.strictEqual(out.signalKill.took.length, 3, "a fast-failing ps leaves time to read every pid on its own");
 });
 
 test("tree kill on an unexpected relay exit: the default stub spares the relay's Brave (and logs brave_spared); the plain-flags stub still kills it", OPTS, async () => {
