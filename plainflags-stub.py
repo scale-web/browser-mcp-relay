@@ -67,8 +67,8 @@ KILL_BRAVE = True                  # a process-tree kill takes the relay's Brave
 PROFILES = {
     "default": {"NAME": "relay-stub", "RELAY": "the relay", "LOG_FILE": "relay-stub.log",
                 "TOOLS_FILE": os.path.join(HERE, "default-tools.json"),
-                # The default relay's Brave outlives it (the next session attaches; a SIGKILL can lose its cookies):
-                # a tree kill spares Brave, which closes on its own when the relay's Playwright pipe closes. The
+                # A tree kill spares the default relay's Brave: a SIGKILL mid-close can lose its cookies and logins,
+                # while a Brave left alone closes gracefully on its own when the relay's Playwright pipe closes. The
                 # grace outlasts the relay's own worst-case shutdown (an 8 s launch wait, then an 8 s closeBrave).
                 "KILL_BRAVE": False, "EXIT_GRACE_S": 20.0,
                 # BROWSER_RELAY_LAZY_START=0: the launcher runs the relay itself instead of starting this stub again.
@@ -460,9 +460,21 @@ class Stub:
         others = 0
         targets = sorted(kill_targets(p.pid, ps_table(), self.tree))
         brave = brave_pids(targets)
+        unnamed = 0
         if not KILL_BRAVE:
-            # Brave unknown (ps failed): the relay only — never risk SIGKILLing Brave.
-            targets = [] if brave is None else [t for t in targets if t not in brave]
+            if brave is None:
+                # The one ps read failed: read each pid on its own. Spare Brave by name and any pid whose name still
+                # cannot be read (never risk SIGKILLing Brave); kill the rest (the upstream child, …) as usual.
+                keep = []
+                for t in targets:
+                    b = brave_pids([t])
+                    if b is None:
+                        unnamed += 1
+                    elif not b:
+                        keep.append(t)
+                targets = keep
+            else:
+                targets = [t for t in targets if t not in brave]
         spared = "unknown" if brave is None else len(brave)
         brave = brave or set()
         braves = 0
@@ -473,16 +485,16 @@ class Stub:
                 braves += pid in brave        # counted only when the kill landed: brave <= others
             except OSError:
                 pass
-        return others, braves, (0 if KILL_BRAVE else spared)
+        return others, braves, (0 if KILL_BRAVE else spared), unnamed
 
     def end_relay(self, why=None, tree=True):
         """The relay is gone or must go: SIGKILL it (and, unless `tree` is false,
         its process tree), reap it, and answer everything that waited on it with
         an error."""
         p = self.proc
-        others, braves, spared = 0, 0, 0
+        others, braves, spared, unnamed = 0, 0, 0, 0
         if tree:
-            others, braves, spared = self.kill_tree()
+            others, braves, spared, unnamed = self.kill_tree()
         else:
             try:
                 os.kill(p.pid, signal.SIGKILL)  # not reaped yet, so the pid is still ours
@@ -501,6 +513,8 @@ class Stub:
         fields = dict(why=why, others=others, brave=braves)
         if not KILL_BRAVE:
             fields["brave_spared"] = spared
+            if unnamed:
+                fields["unnamed_spared"] = unnamed
         event("tree-kill" if tree else "relay-kill", **fields)
         self.why, self.state = RELAY + " " + why, "failed"
         log("relay pid=%d %s" % (p.pid, why))

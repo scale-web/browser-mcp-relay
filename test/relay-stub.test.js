@@ -255,7 +255,10 @@ test("profile settings: the default profile spares Brave and waits 20 s before a
   assert.deepStrictEqual(JSON.parse(r.stdout), [[true, 10, "plainflags-stub"], [false, 20, "relay-stub"]]);
 });
 
-test("ps cannot name the processes: brave_pids() is None; the default stub's tree kill then takes the relay only (brave_spared unknown), the plain-flags one still takes the tree", OPTS, () => {
+test("ps cannot name the processes: brave_pids() is None; the default stub then reads each pid alone — Brave spared, an upstream-like child killed, an unreadable pid spared — while the plain-flags one still takes the tree", OPTS, () => {
+  const bin = mkTmp("relay-stub-none-");
+  const fakeBrave = path.join(bin, "Brave Browser Helper fake");
+  fs.symlinkSync("/bin/sleep", fakeBrave);
   const code = [
     "import importlib.util, json, subprocess, sys",
     "sys.dont_write_bytecode = True",
@@ -266,28 +269,36 @@ test("ps cannot name the processes: brave_pids() is None; the default stub's tre
     "subprocess.run = boom",
     "out = {'none': core.brave_pids([1])}",
     "subprocess.run = real_run",
-    "core.brave_pids = lambda pids: None",
-    "def run(profile):",
+    "real_brave = core.brave_pids",
+    "def run(profile, fail):",
     "    if profile: core.use_profile(profile)",
-    "    relay = subprocess.Popen(['/bin/sleep', '30']); other = subprocess.Popen(['/bin/sleep', '30'])",
-    "    core.kill_targets = lambda r, rows, tree: {other.pid}",
+    "    calls = []",
+    "    def patched(pids):",
+    "        calls.append(list(pids))",
+    "        return None if fail == 'all' or len(calls) == 1 else real_brave(pids)",
+    "    core.brave_pids = patched",
+    `    relay = subprocess.Popen(['/bin/sleep', '30']); upstream = subprocess.Popen(['/bin/sleep', '30']); brave = subprocess.Popen([${JSON.stringify(fakeBrave)}, '30'])`,
+    "    core.kill_targets = lambda r, rows, tree: {upstream.pid, brave.pid}",
     "    stub = object.__new__(core.Stub); stub.proc = relay; stub.tree = {}",
     "    res = stub.kill_tree()",
     "    relay_code = relay.wait(5)",
-    "    other_alive = other.poll() is None",
-    "    if other_alive: other.kill()",
-    "    other.wait(5)",
-    "    return {'result': list(res), 'relay': relay_code, 'otherAlive': other_alive}",
-    "out['plainflags'] = run(None)",
-    "out['default'] = run('default')",
+    "    alive = {'upstream': upstream.poll() is None, 'brave': brave.poll() is None}",
+    "    for c in (upstream, brave):",
+    "        if c.poll() is None: c.kill()",
+    "        c.wait(5)",
+    "    return {'result': list(res), 'relay': relay_code, 'alive': alive}",
+    "out['plainflags'] = run(None, 'batch')",
+    "out['default'] = run('default', 'batch')",
+    "out['defaultUnreadable'] = run('default', 'all')",
     "print(json.dumps(out))",
   ].join("\n");
   const r = spawnSync(PY, ["-I", "-c", code], { encoding: "utf8", timeout: 30000 });
   assert.strictEqual(r.status, 0, r.stderr);
   assert.deepStrictEqual(JSON.parse(r.stdout), {
     none: null,
-    plainflags: { result: [1, 0, 0], relay: -9, otherAlive: false },
-    default: { result: [0, 0, "unknown"], relay: -9, otherAlive: true },
+    plainflags: { result: [2, 0, 0, 0], relay: -9, alive: { upstream: false, brave: false } },
+    default: { result: [1, 0, "unknown", 0], relay: -9, alive: { upstream: false, brave: true } },
+    defaultUnreadable: { result: [0, 0, "unknown", 2], relay: -9, alive: { upstream: true, brave: true } },
   });
 });
 
