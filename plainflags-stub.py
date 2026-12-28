@@ -20,6 +20,8 @@ message body (tool arguments can hold typed text). The relay writes to the
 stub's stderr itself (inherited, not piped: a pipe to a SIGKILLed stub left the
 relay and its Brave running).
 
+relay-stub.py runs this same code for the default relay (use_profile("default"), ask as-ops/ask-gnfh6o).
+
 Python 3.9 stdlib only (/usr/bin/python3 on macOS).
 """
 import json
@@ -54,10 +56,34 @@ INIT_ID = "plainflags-stub:initialize"
 LIST_ID = "plainflags-stub:tools/list"
 ERROR_CODE = -32000
 
+# Which relay this stub stands in for. relay-stub.py (the default relay, ask as-ops/ask-gnfh6o) runs this same code
+# after use_profile("default"); run directly, this file is the plain-flags stub, unchanged.
+NAME = "plainflags-stub"           # log and error prefix, the stub's own request ids
+RELAY = "the plain-flags relay"    # in error replies and log lines
+LOG_FILE = "plainflags-stub.log"   # the event log under ~/Library/Logs
+CHILD_ENV = {"BROWSER_RELAY_PROFILE_MODE": "plainflags"}  # forced in the relay's env
+NODE = "node"                      # the node that runs the relay (relay-stub.py: the launcher's own, when given)
+PROFILES = {
+    "default": {"NAME": "relay-stub", "RELAY": "the relay", "LOG_FILE": "relay-stub.log",
+                "TOOLS_FILE": os.path.join(HERE, "default-tools.json"),
+                # BROWSER_RELAY_LAZY_START=0: the launcher runs the relay itself instead of starting this stub again.
+                "CHILD_ENV": {"BROWSER_RELAY_PROFILE_MODE": "default", "BROWSER_RELAY_LAZY_START": "0"}},
+}
+
+
+def use_profile(name, node=None):
+    """Make this module the stub for the relay `name` (PROFILES); before Stub() only."""
+    global NAME, RELAY, LOG_FILE, TOOLS_FILE, CHILD_ENV, INIT_ID, LIST_ID, NODE
+    p = PROFILES[name]
+    NAME, RELAY, LOG_FILE, TOOLS_FILE, CHILD_ENV = p["NAME"], p["RELAY"], p["LOG_FILE"], p["TOOLS_FILE"], p["CHILD_ENV"]
+    INIT_ID, LIST_ID = NAME + ":initialize", NAME + ":tools/list"
+    if node:
+        NODE = node
+
 
 def log(text):
     try:
-        os.write(2, ("[plainflags-stub] %s\n" % text).encode())
+        os.write(2, ("[%s] %s\n" % (NAME, text)).encode())
     except OSError:
         pass
 
@@ -78,7 +104,7 @@ def event_log_path():
         return p if d == tmp or d.startswith(tmp + os.sep) else None
     if os.environ.get(TEST_CHILD_ENV):
         return None
-    return os.path.join(os.path.expanduser("~"), "Library", "Logs", "plainflags-stub.log")
+    return os.path.join(os.path.expanduser("~"), "Library", "Logs", LOG_FILE)
 
 
 def event(kind, **fields):
@@ -274,7 +300,7 @@ class Stub:
 
     def reply_error(self, i, text):
         log("error reply id=%s" % show_id(i))
-        self.to_client_msg({"jsonrpc": "2.0", "id": i, "error": {"code": ERROR_CODE, "message": "[plainflags-stub] " + text}})
+        self.to_client_msg({"jsonrpc": "2.0", "id": i, "error": {"code": ERROR_CODE, "message": "[%s] " % NAME + text}})
 
     # ── from the client ───────────────────────────────────────────────────────
 
@@ -300,13 +326,13 @@ class Stub:
             # Never start the relay on a made-up initialize: before the client's own, refuse.
             log("%s id=%s before initialize — refused, the relay is not started" % (method, show_id(msg["id"])))
             return self.to_client_msg({"jsonrpc": "2.0", "id": msg["id"], "error": {
-                "code": -32600, "message": "[plainflags-stub] %s before initialize: the plain-flags relay starts only "
-                                           "after the client's initialize" % method}})
+                "code": -32600, "message": "[%s] %s before initialize: %s starts only "
+                                           "after the client's initialize" % (NAME, method, RELAY)}})
         if self.state == "failed" and time.monotonic() - self.last_start < self.restart_every:
             left = self.restart_every - (time.monotonic() - self.last_start)
             return self.reply_error(msg["id"], "%s; it is started again at most once per %d s — retry in %d s."
                                     % (self.why, self.restart_every, left + 1))
-        log("%s id=%s (%d bytes) — starting the plain-flags relay" % (method, show_id(msg["id"]), len(line)))
+        log("%s id=%s (%d bytes) — starting %s" % (method, show_id(msg["id"]), len(line), RELAY))
         self.queue.append((line, msg))
         self.start()
         return None
@@ -340,10 +366,11 @@ class Stub:
     def start(self):
         import subprocess
         self.last_start = self.started_at = time.monotonic()
-        env = dict(os.environ, BROWSER_RELAY_PROFILE_MODE="plainflags")
+        env = dict(os.environ, **CHILD_ENV)
+        env.pop("BROWSER_RELAY_STUB_NODE", None)  # relay-stub.py's, for this start only
         try:
             self.proc = subprocess.Popen(
-                ["node", self.script], stdin=subprocess.PIPE, stdout=subprocess.PIPE,  # stderr: the stub's own
+                [NODE, self.script], stdin=subprocess.PIPE, stdout=subprocess.PIPE,  # stderr: the stub's own
                 env=env, bufsize=0)  # the caller's process group, as a direct launch: a group kill takes it too
         except OSError as e:
             self.proc = None
@@ -387,11 +414,11 @@ class Stub:
     def on_relay_list(self, msg):
         result = msg.get("result")
         if not isinstance(result, dict):
-            return log("WARN the relay's tools/list failed — still serving plainflags-tools.json's list")
+            return log("WARN the relay's tools/list failed — still serving %s's list" % os.path.basename(TOOLS_FILE))
         if result != self.tools:
-            log("WARN the relay's tools/list differs from plainflags-tools.json (%d vs %d tools) — serving the "
+            log("WARN the relay's tools/list differs from %s (%d vs %d tools) — serving the "
                 "relay's and sending notifications/tools/list_changed; regenerate the file"
-                % (len(result.get("tools") or []), len(self.tools.get("tools") or [])))
+                % (os.path.basename(TOOLS_FILE), len(result.get("tools") or []), len(self.tools.get("tools") or [])))
             self.tools = result
             self.to_client_msg({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
         return None
@@ -452,7 +479,7 @@ class Stub:
         if why is None:
             why = "exited (code %d)" % code if code >= 0 else "was killed (signal %d)" % -code
         event("tree-kill" if tree else "relay-kill", why=why, others=others, brave=braves)
-        self.why, self.state = "the plain-flags relay " + why, "failed"
+        self.why, self.state = RELAY + " " + why, "failed"
         log("relay pid=%d %s" % (p.pid, why))
         waiting = list(self.inflight.values()) + [m["id"] for _, m in self.queue
                                                  if m and isinstance(m.get("method"), str) and "id" in m]
@@ -462,7 +489,7 @@ class Stub:
                                 "(at most once per %d s)." % (self.why, self.restart_every))
 
     def fail(self, why):
-        self.why, self.state = "the plain-flags relay " + why, "failed"
+        self.why, self.state = RELAY + " " + why, "failed"
         log(self.why)
         queued, self.queue = self.queue, []
         for _, m in queued:

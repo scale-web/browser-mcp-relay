@@ -126,6 +126,9 @@ function harnessEnv(home) {
   // Default pool dir for anything that loads pool-shared.js without its own
   // override; the standalone default would be <repo>/.browser-data.
   env.BROWSER_RELAY_POOL_DIR = path.join(home, "default-pool-dir");
+  // The launcher starts the relay itself, as before the lazy stub (relay-stub.py):
+  // tests that spawn it expect the real relay. The stub's own tests set it on.
+  env.BROWSER_RELAY_LAZY_START = "0";
   if (fs.existsSync(REAL_PLAYWRIGHT_BROWSERS)) env.PLAYWRIGHT_BROWSERS_PATH = REAL_PLAYWRIGHT_BROWSERS;
   return env;
 }

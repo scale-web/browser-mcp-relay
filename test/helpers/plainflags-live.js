@@ -14,6 +14,8 @@ const { REPO, homeTmp } = require("./isolation.js");
 const { startRelay } = require("./mcp.js");
 
 const TOOLS_FILE = path.join(REPO, "plainflags-tools.json");
+// The default relay's file (relay-stub.py, ask as-ops/ask-gnfh6o): same shape.
+const DEFAULT_TOOLS_FILE = path.join(REPO, "default-tools.json");
 // Methods a client may send without meaning to use a tool (Claude Code 2.1.296
 // opens every server with `server/discover`, before initialize). The relay's
 // replies are recorded; the stub answers a "Method not found" one itself, so
@@ -69,26 +71,30 @@ function probe(r) {
   });
 }
 
-async function captureLive() {
+/** @param {"plainflags"|"default"} [relay="plainflags"] which relay to capture */
+async function captureLive(relay = "plainflags") {
   const home = homeTmp("pf-tools-");
-  // The sign-in list and the ask store under the temp HOME (never the repo's
-  // plainflags-signin.json); the known accounts stay the real list.
-  const signin = path.join(home, "plainflags-signin.json");
-  fs.writeFileSync(signin, JSON.stringify({ accounts: [] }));
-  const fixture = path.join(home, "fixture.json");
-  fs.writeFileSync(fixture, JSON.stringify({ signinFile: signin, asksDir: path.join(home, "no-asks") }));
-  const r = await startRelay({
-    env: {
-      HOME: home,
-      CLAUDE_PROJECT_DIR: path.join(home, "proj-pf-tools"),
-      BROWSER_RELAY_TEST_LAUNCH: "1",
-      BROWSER_HEADLESS_ENABLE: "true",
-      TELEMETRY_ENABLE: "false",
-      BROWSER_RELAY_PROFILE_MODE: "plainflags",
-      BROWSER_RELAY_TEST_PLAINFLAGS_FIXTURE: fixture,
-    },
-    realUpstream: true,
-  });
+  const env = {
+    HOME: home,
+    CLAUDE_PROJECT_DIR: path.join(home, "proj-pf-tools"),
+    BROWSER_RELAY_TEST_LAUNCH: "1",
+    BROWSER_HEADLESS_ENABLE: "true",
+    TELEMETRY_ENABLE: "false",
+    BROWSER_RELAY_LAZY_START: "0", // the relay itself, never its stub
+  };
+  if (relay === "default") {
+    env.BROWSER_RELAY_PROFILE_MODE = "default";
+  } else {
+    // The sign-in list and the ask store under the temp HOME (never the repo's
+    // plainflags-signin.json); the known accounts stay the real list.
+    const signin = path.join(home, "plainflags-signin.json");
+    fs.writeFileSync(signin, JSON.stringify({ accounts: [] }));
+    const fixture = path.join(home, "fixture.json");
+    fs.writeFileSync(fixture, JSON.stringify({ signinFile: signin, asksDir: path.join(home, "no-asks") }));
+    env.BROWSER_RELAY_PROFILE_MODE = "plainflags";
+    env.BROWSER_RELAY_TEST_PLAINFLAGS_FIXTURE = fixture;
+  }
+  const r = await startRelay({ env, realUpstream: true });
   try {
     const toolsList = await r.request("tools/list", {}, 60000);
     const otherMethods = await probe(r);
@@ -106,4 +112,4 @@ async function captureLive() {
   }
 }
 
-module.exports = { captureLive, comparable, TOOLS_FILE, TMPDIR_TOKEN, PROBE_METHODS };
+module.exports = { captureLive, comparable, TOOLS_FILE, DEFAULT_TOOLS_FILE, TMPDIR_TOKEN, PROBE_METHODS };
