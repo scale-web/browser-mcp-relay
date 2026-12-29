@@ -20,6 +20,8 @@ message body (tool arguments can hold typed text). The relay writes to the
 stub's stderr itself (inherited, not piped: a pipe to a SIGKILLed stub left the
 relay and its Brave running).
 
+relay-stub.py runs this same code for the default relay (use_profile("default"), ask as-ops/ask-gnfh6o).
+
 Python 3.9 stdlib only (/usr/bin/python3 on macOS).
 """
 import json
@@ -54,10 +56,40 @@ INIT_ID = "plainflags-stub:initialize"
 LIST_ID = "plainflags-stub:tools/list"
 ERROR_CODE = -32000
 
+# Which relay this stub stands in for. relay-stub.py (the default relay, ask as-ops/ask-gnfh6o) runs this same code
+# after use_profile("default"); run directly, this file is the plain-flags stub, unchanged.
+NAME = "plainflags-stub"           # log and error prefix, the stub's own request ids
+RELAY = "the plain-flags relay"    # in error replies and log lines
+LOG_FILE = "plainflags-stub.log"   # the event log under ~/Library/Logs
+CHILD_ENV = {"BROWSER_RELAY_PROFILE_MODE": "plainflags"}  # forced in the relay's env
+NODE = "node"                      # the node that runs the relay (relay-stub.py: the launcher's own, when given)
+KILL_BRAVE = True                  # a process-tree kill takes the relay's Brave too
+PROFILES = {
+    "default": {"NAME": "relay-stub", "RELAY": "the relay", "LOG_FILE": "relay-stub.log",
+                "TOOLS_FILE": os.path.join(HERE, "default-tools.json"),
+                # A tree kill spares the default relay's Brave: a SIGKILL mid-close can lose its cookies and logins,
+                # while a Brave left alone closes gracefully on its own when the relay's Playwright pipe closes. The
+                # grace outlasts the relay's own worst-case shutdown (an 8 s launch wait, then an 8 s closeBrave).
+                "KILL_BRAVE": False, "EXIT_GRACE_S": 20.0,
+                # BROWSER_RELAY_LAZY_START=0: the launcher runs the relay itself instead of starting this stub again.
+                "CHILD_ENV": {"BROWSER_RELAY_PROFILE_MODE": "default", "BROWSER_RELAY_LAZY_START": "0"}},
+}
+
+
+def use_profile(name, node=None):
+    """Make this module the stub for the relay `name` (PROFILES); before Stub() only."""
+    global NAME, RELAY, LOG_FILE, TOOLS_FILE, CHILD_ENV, INIT_ID, LIST_ID, NODE, KILL_BRAVE, EXIT_GRACE_S
+    p = PROFILES[name]
+    NAME, RELAY, LOG_FILE, TOOLS_FILE, CHILD_ENV = p["NAME"], p["RELAY"], p["LOG_FILE"], p["TOOLS_FILE"], p["CHILD_ENV"]
+    KILL_BRAVE, EXIT_GRACE_S = p["KILL_BRAVE"], p["EXIT_GRACE_S"]
+    INIT_ID, LIST_ID = NAME + ":initialize", NAME + ":tools/list"
+    if node:
+        NODE = node
+
 
 def log(text):
     try:
-        os.write(2, ("[plainflags-stub] %s\n" % text).encode())
+        os.write(2, ("[%s] %s\n" % (NAME, text)).encode())
     except OSError:
         pass
 
@@ -78,7 +110,7 @@ def event_log_path():
         return p if d == tmp or d.startswith(tmp + os.sep) else None
     if os.environ.get(TEST_CHILD_ENV):
         return None
-    return os.path.join(os.path.expanduser("~"), "Library", "Logs", "plainflags-stub.log")
+    return os.path.join(os.path.expanduser("~"), "Library", "Logs", LOG_FILE)
 
 
 def event(kind, **fields):
@@ -171,24 +203,35 @@ def kill_targets(relay, rows, remembered):
     return (live | left) - {relay, 1, os.getpid()}
 
 
-def brave_pids(pids):
-    """The pids among `pids` that are Brave processes (browser or helper), by executable name — for the event log
-    only; empty when ps cannot say. Never raises (any process can set its own name, bytes included): it runs before
-    the kill and must never stop it."""
+BRAVE_PS = "/bin/ps"  # brave_pids' ps (tests point it at a stand-in)
+NAME_READS_S = 2.0    # one deadline for the default profile's per-pid name reads, all of them together
+
+
+def brave_pids(pids, timeout=2.0):
+    """The pids among `pids` that are Brave processes (browser or helper), by executable name, or None when ps
+    cannot say: it failed to run, timed out, was killed by a signal, or exited non-zero without one parsable line
+    (that includes ps's exit 1 for pids that have all exited: None then only spares processes already gone). A
+    non-zero exit WITH lines (some of the pids had exited) is an answer. The event log counts them; the default profile's tree kill spares them, and on None reads each pid on
+    its own (Stub.kill_tree). Never raises (any process can set its own name, bytes included): it runs before the
+    kill and must never stop it."""
     try:
         import subprocess
         if not pids:
             return set()
-        out = subprocess.run(["/bin/ps", "-o", "pid=,comm=", "-p", ",".join(str(x) for x in pids)],
-                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=2).stdout
-        found = set()
-        for line in out.decode("utf-8", "replace").splitlines():
+        r = subprocess.run([BRAVE_PS, "-o", "pid=,comm=", "-p", ",".join(str(x) for x in pids)],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout)
+        if r.returncode < 0:
+            return None
+        found, parsed = set(), 0
+        for line in r.stdout.decode("utf-8", "replace").splitlines():
             parts = line.strip().split(None, 1)
-            if len(parts) == 2 and parts[0].isdigit() and "brave" in os.path.basename(parts[1]).lower():
-                found.add(int(parts[0]))
-        return found
+            if len(parts) == 2 and parts[0].isdigit():
+                parsed += 1
+                if "brave" in os.path.basename(parts[1]).lower():
+                    found.add(int(parts[0]))
+        return None if r.returncode != 0 and parsed == 0 else found
     except Exception:
-        return set()
+        return None
 
 
 def load_tools_file():
@@ -274,7 +317,7 @@ class Stub:
 
     def reply_error(self, i, text):
         log("error reply id=%s" % show_id(i))
-        self.to_client_msg({"jsonrpc": "2.0", "id": i, "error": {"code": ERROR_CODE, "message": "[plainflags-stub] " + text}})
+        self.to_client_msg({"jsonrpc": "2.0", "id": i, "error": {"code": ERROR_CODE, "message": "[%s] " % NAME + text}})
 
     # ── from the client ───────────────────────────────────────────────────────
 
@@ -300,13 +343,13 @@ class Stub:
             # Never start the relay on a made-up initialize: before the client's own, refuse.
             log("%s id=%s before initialize — refused, the relay is not started" % (method, show_id(msg["id"])))
             return self.to_client_msg({"jsonrpc": "2.0", "id": msg["id"], "error": {
-                "code": -32600, "message": "[plainflags-stub] %s before initialize: the plain-flags relay starts only "
-                                           "after the client's initialize" % method}})
+                "code": -32600, "message": "[%s] %s before initialize: %s starts only "
+                                           "after the client's initialize" % (NAME, method, RELAY)}})
         if self.state == "failed" and time.monotonic() - self.last_start < self.restart_every:
             left = self.restart_every - (time.monotonic() - self.last_start)
             return self.reply_error(msg["id"], "%s; it is started again at most once per %d s — retry in %d s."
                                     % (self.why, self.restart_every, left + 1))
-        log("%s id=%s (%d bytes) — starting the plain-flags relay" % (method, show_id(msg["id"]), len(line)))
+        log("%s id=%s (%d bytes) — starting %s" % (method, show_id(msg["id"]), len(line), RELAY))
         self.queue.append((line, msg))
         self.start()
         return None
@@ -337,13 +380,22 @@ class Stub:
 
     # ── the relay ─────────────────────────────────────────────────────────────
 
+    def node(self):
+        """NODE while it is still executable, else `node` on PATH: a session can stay idle for days, and the
+        launcher's resolved node (a versioned folder) may be gone by its first call."""
+        if NODE == "node" or os.access(NODE, os.X_OK):
+            return NODE
+        log("%s is gone — starting the relay with node on PATH" % NODE)
+        return "node"
+
     def start(self):
         import subprocess
         self.last_start = self.started_at = time.monotonic()
-        env = dict(os.environ, BROWSER_RELAY_PROFILE_MODE="plainflags")
+        env = dict(os.environ, **CHILD_ENV)
+        env.pop("BROWSER_RELAY_STUB_NODE", None)  # relay-stub.py's, for this start only
         try:
             self.proc = subprocess.Popen(
-                ["node", self.script], stdin=subprocess.PIPE, stdout=subprocess.PIPE,  # stderr: the stub's own
+                [self.node(), self.script], stdin=subprocess.PIPE, stdout=subprocess.PIPE,  # stderr: the stub's own
                 env=env, bufsize=0)  # the caller's process group, as a direct launch: a group kill takes it too
         except OSError as e:
             self.proc = None
@@ -387,11 +439,11 @@ class Stub:
     def on_relay_list(self, msg):
         result = msg.get("result")
         if not isinstance(result, dict):
-            return log("WARN the relay's tools/list failed — still serving plainflags-tools.json's list")
+            return log("WARN the relay's tools/list failed — still serving %s's list" % os.path.basename(TOOLS_FILE))
         if result != self.tools:
-            log("WARN the relay's tools/list differs from plainflags-tools.json (%d vs %d tools) — serving the "
+            log("WARN the relay's tools/list differs from %s (%d vs %d tools) — serving the "
                 "relay's and sending notifications/tools/list_changed; regenerate the file"
-                % (len(result.get("tools") or []), len(self.tools.get("tools") or [])))
+                % (os.path.basename(TOOLS_FILE), len(result.get("tools") or []), len(self.tools.get("tools") or [])))
             self.tools = result
             self.to_client_msg({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
         return None
@@ -418,6 +470,26 @@ class Stub:
         others = 0
         targets = sorted(kill_targets(p.pid, ps_table(), self.tree))
         brave = brave_pids(targets)
+        unnamed = 0
+        if not KILL_BRAVE:
+            if brave is None:
+                # The one ps read failed: read each pid on its own. Spare Brave by name and any pid whose name still
+                # cannot be read (never risk SIGKILLing Brave); kill the rest (the upstream child, …) as usual.
+                # One deadline for all of them: the stub's only thread waits here.
+                keep = []
+                deadline = time.monotonic() + NAME_READS_S
+                for t in targets:
+                    left = deadline - time.monotonic()
+                    b = brave_pids([t], timeout=left) if left > 0 else None
+                    if b is None:
+                        unnamed += 1
+                    elif not b:
+                        keep.append(t)
+                targets = keep
+            else:
+                targets = [t for t in targets if t not in brave]
+        spared = "unknown" if brave is None else len(brave)
+        brave = brave or set()
         braves = 0
         for pid in [p.pid] + targets:
             try:
@@ -426,16 +498,16 @@ class Stub:
                 braves += pid in brave        # counted only when the kill landed: brave <= others
             except OSError:
                 pass
-        return others, braves
+        return others, braves, (0 if KILL_BRAVE else spared), unnamed
 
     def end_relay(self, why=None, tree=True):
         """The relay is gone or must go: SIGKILL it (and, unless `tree` is false,
         its process tree), reap it, and answer everything that waited on it with
         an error."""
         p = self.proc
-        others, braves = 0, 0
+        others, braves, spared, unnamed = 0, 0, 0, 0
         if tree:
-            others, braves = self.kill_tree()
+            others, braves, spared, unnamed = self.kill_tree()
         else:
             try:
                 os.kill(p.pid, signal.SIGKILL)  # not reaped yet, so the pid is still ours
@@ -451,8 +523,13 @@ class Stub:
         self.proc, self.deadline, self.tree_stale = None, None, False
         if why is None:
             why = "exited (code %d)" % code if code >= 0 else "was killed (signal %d)" % -code
-        event("tree-kill" if tree else "relay-kill", why=why, others=others, brave=braves)
-        self.why, self.state = "the plain-flags relay " + why, "failed"
+        fields = dict(why=why, others=others, brave=braves)
+        if not KILL_BRAVE:
+            fields["brave_spared"] = spared
+            if unnamed:
+                fields["unnamed_spared"] = unnamed
+        event("tree-kill" if tree else "relay-kill", **fields)
+        self.why, self.state = RELAY + " " + why, "failed"
         log("relay pid=%d %s" % (p.pid, why))
         waiting = list(self.inflight.values()) + [m["id"] for _, m in self.queue
                                                  if m and isinstance(m.get("method"), str) and "id" in m]
@@ -462,7 +539,7 @@ class Stub:
                                 "(at most once per %d s)." % (self.why, self.restart_every))
 
     def fail(self, why):
-        self.why, self.state = "the plain-flags relay " + why, "failed"
+        self.why, self.state = RELAY + " " + why, "failed"
         log(self.why)
         queued, self.queue = self.queue, []
         for _, m in queued:

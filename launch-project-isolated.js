@@ -41,6 +41,10 @@
  *   logged-in profile; a temp-path project gets an ephemeral dir under
  *   session-clones-plainflags/. The relay itself refuses any other pool dir in
  *   that mode (src/plainflags-mode.js folderRefusal).
+ * - Lazy start (default mode; ask as-ops/ask-gnfh6o): this process becomes
+ *   relay-stub.py (execve, same pid) and the relay starts at the first tool
+ *   call — docs/REFERENCE.md "When the relay starts (lazy start)".
+ *   BROWSER_RELAY_LAZY_START=0 (process env) starts it now, as before.
  */
 const fs = require("node:fs");
 const os = require("node:os");
@@ -72,6 +76,41 @@ const profileMode = plainflagsMode.profileMode(process.env);
   const { testLaunchRequested, assertTestLaunchAllowed } = require(path.join(__dirname, "src", "cdp-bridge.js"));
   if (testLaunchRequested()) {
     try { assertTestLaunchAllowed(); } catch (e) { process.stderr.write(`${e.message}\n`); process.exit(1); }
+  }
+}
+
+// Lazy start (ask as-ops/ask-gnfh6o): the default relay replaces this process
+// with relay-stub.py (same pid, same stdio), which answers the MCP handshake
+// from default-tools.json and starts the real relay — this file again, with
+// BROWSER_RELAY_LAZY_START=0 — on the session's first tool call. An idle session
+// then holds a ~8 MB Python stub instead of a ~60 MB relay. After the mode and
+// test-hook refusals above, before anything is written (registry, profile dir).
+// Not for the plain-flags relay (plainflags-stub.py is its stand-in). Falls back
+// to starting the relay now when any piece is missing, Python does not run, or execve fails.
+{
+  const v = String(process.env.BROWSER_RELAY_LAZY_START ?? "").trim().toLowerCase();
+  const off = v === "0" || v === "false" || v === "off";
+  const [major, minor] = process.versions.node.split(".").map(Number);
+  // Before Node 26.1 a failed execve aborts the process instead of throwing.
+  const execveSafe = typeof process.execve === "function" && (major > 26 || (major === 26 && minor >= 1));
+  if (!off && profileMode !== plainflagsMode.PLAINFLAGS && execveSafe) {
+    const PY = "/usr/bin/python3";
+    const STUB = path.join(__dirname, "relay-stub.py");
+    try {
+      fs.accessSync(PY, fs.constants.X_OK);
+      // /usr/bin/python3 is a shim that exists without the Command Line Tools: prove it runs (~30 ms), no stdio.
+      const probe = require("node:child_process").spawnSync(PY, ["-c", ""], { stdio: "ignore", timeout: 10000 });
+      if (probe.status !== 0) throw new Error(`${PY} -c '' did not run (status ${probe.status}${probe.error ? `, ${probe.error.code}` : ""})`);
+      fs.accessSync(path.join(__dirname, "plainflags-stub.py"), fs.constants.R_OK);
+      fs.accessSync(STUB, fs.constants.R_OK);
+      const s = JSON.parse(fs.readFileSync(path.join(__dirname, "default-tools.json"), "utf8"));
+      if (!s || !s.protocol || !Array.isArray(s.protocol.supported) || !s.initialize || !s.toolsList ||
+          !Array.isArray(s.toolsList.tools) || !s.otherMethods) throw new Error("default-tools.json has the wrong shape");
+      // fs.writeSync, not process.stderr: leave fd 2's flags as Node found them.
+      process.execve(PY, [PY, STUB], { ...process.env, BROWSER_RELAY_STUB_NODE: process.execPath });
+    } catch (e) {
+      fs.writeSync(2, `[relay-wrapper] lazy start unavailable (${e.code || e.message}) — starting the relay now\n`);
+    }
   }
 }
 
